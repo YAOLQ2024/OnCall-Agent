@@ -14,6 +14,7 @@ from loguru import logger
 
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
+from app.services.aiops_service import aiops_service
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -110,7 +111,17 @@ async def delete_session(
     session_id: str,
     uid: CurrentUser,
 ) -> Dict[str, Any]:
-    """级联删除会话元数据、持久化消息及 LangGraph 状态机 Checkpoint。"""
+    """删除已授权会话的 Pi 产物、消息及检查点。"""
+    if session_db_manager.get_session(session_id, uid) is None:
+        raise HTTPException(status_code=404, detail="会话不存在或无权删除")
+    try:
+        await run_in_threadpool(
+            aiops_service.sandbox_manager.delete_session,
+            uid, session_id, session_db_manager.pi_session_owners(),
+        )
+    except (OSError, ValueError) as error:
+        logger.warning("清理 Pi 会话产物失败: {}", type(error).__name__)
+        raise HTTPException(500, detail="清理会话产物失败，可重试") from None
     if not session_db_manager.delete_session(session_id, user_id=uid):
         raise HTTPException(status_code=404, detail="会话不存在或无权删除")
 

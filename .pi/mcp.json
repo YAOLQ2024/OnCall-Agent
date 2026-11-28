@@ -1,0 +1,21 @@
+{
+  "autoEnableCodemode": false,
+  "mcpServers": {
+    "cls": {
+      "command": "${PYTHON_BIN}",
+      "args": ["-u", "${REPO_ROOT}/mcp_servers/cls_server.py", "--stdio"],
+      "cwd": "${REPO_ROOT}",
+      "exposure": "direct",
+      "timeout": 30,
+      "description": "Cloud Log Service (CLS): search topics by service, fetch timestamps, search service logs, and trace distributed request spans."
+    },
+    "monitor": {
+      "command": "${PYTHON_BIN}",
+      "args": ["-u", "${REPO_ROOT}/mcp_servers/monitor_server.py", "--stdio"],
+      "cwd": "${REPO_ROOT}",
+      "exposure": "direct",
+      "timeout": 30,
+      "description": "SRE Monitoring service: list active alerts and query CPU, memory, disk, and latency metrics by service."
+    }
+  }
+}

@@ -104,6 +104,13 @@ def resolve_user_id(request: Request, authorization: str | None = Header(None)) 
 CurrentUser = Annotated[str, Depends(resolve_user_id)]
 
 
+def require_admin(uid: CurrentUser) -> str:
+    user = session_db_manager.get_user(uid)
+    if user is None or user.role != "admin":
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return uid
+
+
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)

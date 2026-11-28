@@ -605,14 +605,14 @@
                 <button id="mcpServersTab" class="memory-profile-secondary" type="button" aria-pressed="true" aria-controls="mcpServersPane">已挂载服务</button>
                 <button id="mcpAddTab" class="memory-profile-secondary" type="button" aria-pressed="false" aria-controls="mcpAddPane">+ 添加新探针</button>
                 <button id="mcpJsonTab" class="memory-profile-secondary" type="button" aria-pressed="false" aria-controls="mcpJsonPane">JSON 极速配置</button>
-                <button id="mcpToolsTab" class="memory-profile-secondary" type="button" aria-pressed="false" aria-controls="mcpToolsPane">工具全景 (Schema)</button>
+                <button id="mcpToolsTab" class="memory-profile-secondary" type="button" aria-pressed="false" aria-controls="mcpToolsPane">注册表工具 Schema</button>
             </nav>
 
             <!-- 面板 1: 服务列表 -->
             <div id="mcpServersPane">
                 <div class="mcp-server-header-actions">
-                    <p class="mcp-helper-text">支持 stdio 本地管道与 HTTP 远程服务。配置变更即刻生效并自动热重载，无需重启整个 Agent。</p>
-                    <button id="mcpRefreshAllBtn" class="memory-profile-secondary" type="button">🔄 立即刷新探测</button>
+                    <p class="mcp-helper-text">Pi 工具列表来自最近一次排障。远程探针变更在下一次排障时加载。</p>
+                    <button id="mcpRefreshAllBtn" class="memory-profile-secondary" type="button">刷新注册表探测</button>
                 </div>
                 <div id="mcpServersList" class="mcp-servers-list">
                     <!-- 动态生成服务卡片 -->
@@ -627,26 +627,13 @@
                             <label for="mcpServerName">服务标识 (ID)*</label>
                             <input id="mcpServerName" type="text" placeholder="例如 weather-service 或 my-ops" required autocomplete="off">
                         </div>
-                        <div>
-                            <label for="mcpTransport">通信协议</label>
-                            <select id="mcpTransport">
-                                <option value="stdio">stdio (本地子进程管道，推荐)</option>
-                                <option value="streamable-http">streamable-http / SSE (远程微服务)</option>
-                            </select>
-                        </div>
                     </div>
-                    <div id="mcpStdioFields">
-                        <label for="mcpCommand">执行命令 (Command)*</label>
-                        <input id="mcpCommand" type="text" placeholder="例如 python 或 npx 或绝对路径" value="python" autocomplete="off">
-                        <label for="mcpArgs">启动参数 (Args，每行一个参数)</label>
-                        <textarea id="mcpArgs" rows="3" placeholder="-u&#10;mcp_servers/my_monitor_mcp.py"></textarea>
-                    </div>
-                    <div id="mcpHttpFields" hidden>
-                        <label for="mcpUrl">服务 URL*</label>
-                        <input id="mcpUrl" type="url" placeholder="例如 http://localhost:8005/mcp" autocomplete="off">
+                    <div id="mcpHttpFields">
+                        <label for="mcpUrl">已批准的 Streamable HTTP 地址*</label>
+                        <input id="mcpUrl" type="url" required autocomplete="off">
                     </div>
                     <div class="memory-profile-actions" style="margin-top: 16px;">
-                        <button class="knowledge-primary" type="submit">保存并立即挂载</button>
+                        <button class="knowledge-primary" type="submit">保存远程探针</button>
                         <button id="mcpAddCancelBtn" class="memory-profile-secondary" type="button">取消</button>
                     </div>
                 </form>
@@ -654,7 +641,7 @@
 
             <!-- 面板 3: JSON 配置编辑 -->
             <div id="mcpJsonPane" hidden>
-                <p class="mcp-helper-text">实时双向同步项目根目录 <code>mcp_servers.json</code>，格式与 VS Code (Cline) / Claude Desktop 100% 互通通用。</p>
+                <p class="mcp-helper-text">管理员可编辑已批准的远程探针。自定义本机探针由服务端配置。</p>
                 <div class="mcp-json-editor-container">
                     <textarea id="mcpJsonEditor" class="mcp-json-editor" spellcheck="false" rows="12"></textarea>
                 </div>

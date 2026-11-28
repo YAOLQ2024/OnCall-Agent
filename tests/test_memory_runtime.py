@@ -9,7 +9,6 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from langgraph.runtime import Runtime
 from pydantic import PrivateAttr
 
 from app.config import config
@@ -186,7 +185,7 @@ class CapturingModel(SessionModel):
 def test_http_rag_general_and_aiops_use_one_private_context_per_turn(integrated_app, monkeypatch):
     from app.api import chat, aiops
     from app.core.llm_factory import llm_factory
-    from app.services import aiops_service as aiops_module
+    from app.agent.pi_harness import PiRunResult, PiStreamEvent, ToolCallTrace
 
     app, _, saver, rag, aiops_worker = integrated_app
     retrieval = chat.memory_service.retrieval
@@ -202,21 +201,16 @@ def test_http_rag_general_and_aiops_use_one_private_context_per_turn(integrated_
     monkeypatch.setattr(llm_factory, "create_chat_model", lambda **kwargs: model)
     observed = []
 
-    async def planner(state, runtime: Runtime[MemoryRunContext]):
-        observed.append(runtime.context)
-        return {"plan": [state["input"]]}
+    async def pi_run(prompt, workspace, cfg):
+        observed.append(prompt)
+        tool = ToolCallTrace(tool_call_id="submit", tool_name="submit_diagnosis", args={
+            "level": "insufficient_evidence", "explanation": "report",
+        })
+        result = PiRunResult(run_id=workspace.run_id, provider=cfg.provider, model=cfg.model,
+                             settled=True, status="completed", final_text="report", tool_traces=[tool])
+        yield PiStreamEvent(type="complete", data=result.model_dump())
 
-    async def executor(state, runtime: Runtime[MemoryRunContext]):
-        observed.append(runtime.context)
-        return {"plan": [], "past_steps": [(state["plan"][0], "checked")]}
-
-    async def replanner(state, runtime: Runtime[MemoryRunContext]):
-        observed.append(runtime.context)
-        return {"response": "report"}
-
-    for name, handler in (("planner", planner), ("executor", executor), ("replanner", replanner)):
-        monkeypatch.setattr(aiops_module, name, handler)
-    monkeypatch.setattr(aiops_worker, "graph", aiops_worker._build_graph())
+    monkeypatch.setattr(aiops_worker.pi_runner, "stream_run", pi_run)
 
     with TestClient(app) as client:
         response = client.post("/api/chat", headers=headers(), json={"Id": "m3-rag", "Question": "ERR-503"})
@@ -246,17 +240,17 @@ def test_http_rag_general_and_aiops_use_one_private_context_per_turn(integrated_
 
         stream = events(client.post("/api/chat_stream", headers=headers(), json={"Id": "m3-aiops", "Question": "aiops ERR-503"}))
         assert stream[1]["data"]["incidents"][0]["title"] == "ALICE-ONLY"
-        assert stream[-1]["type"] == "done" and stream[-1]["data"]["answer"] == "report"
-        assert len(observed) == 3 and all(context is observed[0] for context in observed)
-        assert observed[0].incidents[0].memory_id == alice["memory_id"]
-        assert preference in observed[0].reference
+        assert stream[-1]["type"] == "done" and "report" in stream[-1]["data"]["answer"]
+        assert len(observed) == 1 and observed[0].count("ALICE-ONLY") == 1
+        assert "BOB-ONLY" not in observed[0]
+        assert preference in observed[0]
 
         observed.clear()
         standalone = events(client.post("/api/aiops", headers=headers(), json={
             "session_id": "m3-direct", "symptoms": "ERR-503", "memory_scope": {"environment": "production"},
         }))
-        assert standalone[0]["type"] == "memory_recall" and standalone[-1]["diagnosis"]["report"] == "report"
-        assert len(observed) == 3 and observed[0].incidents[0].memory_id == alice["memory_id"]
+        assert standalone[0]["type"] == "memory_recall" and "report" in standalone[-1]["diagnosis"]["report"]
+        assert len(observed) == 1 and observed[0].count("ALICE-ONLY") == 1
 
         retrieval.incidents.withdraw(ALICE, alice["memory_id"], alice["revision"])
         repeated = events(client.post("/api/chat_stream", headers=headers(), json={"Id": "m3-rag", "Question": "ERR-503"}))

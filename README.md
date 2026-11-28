@@ -200,6 +200,7 @@ flowchart LR
 
 ### 环境要求
 - **Python**: `3.11 ~ 3.13`
+- **Node.js**: `22.19+`（Pi 排障运行时）
 - **向量数据库**: Milvus 2.x（本地 Docker Compose 或远程 SSH 隧道）
 - **模型密钥**: 千问平台 API Key（`QWEN_API_KEY`）；如需联网搜索，可选配置 `TAVILY_API_KEY`
 
@@ -213,6 +214,7 @@ cd OnCall-Agent
 uv venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 uv pip install -e ".[dev]"
+npm ci --prefix pi_runtime
 ```
 
 ### 2. 配置环境变量

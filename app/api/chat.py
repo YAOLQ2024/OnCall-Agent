@@ -86,7 +86,15 @@ async def chat(request: ChatRequest, uid: CurrentUser):
             answer = "【AIOps 线上故障排查已介入】\n"
             async for event in aiops_service.execute(request.question, session_id=request.id, user_id=uid, memory_context=memory):
                 if event.get("type") == "error":
-                    raise RuntimeError(event.get("message", "AIOps 执行失败"))
+                    return JSONResponse(status_code=500, content={
+                        "code": 500, "message": "error",
+                        "data": {
+                            "success": False, "answer": None,
+                            "errorMessage": event.get("message", "AIOps 执行失败"),
+                            "diagnosis": event.get("diagnosis"),
+                            "run_status": event.get("run_status"),
+                        },
+                    })
                 if event.get("type") == "complete":
                     answer = event.get("response", answer)
                 elif event.get("type") in {"plan", "step_complete"}:
@@ -186,7 +194,14 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
                 async for event in aiops_service.execute(request.question, session_id=request.id, user_id=uid, memory_context=memory):
                     ev_type = event.get("type", "step")
                     if ev_type == "error":
-                        raise RuntimeError(event.get("message", "AIOps 执行失败"))
+                        yield {
+                            "event": "message",
+                            "data": json.dumps({
+                                "type": "error", "data": event.get("message", "AIOps 执行失败"),
+                                "diagnosis": event.get("diagnosis"), "run_status": event.get("run_status"),
+                            }, ensure_ascii=False),
+                        }
+                        return
                     if ev_type == "complete":
                         final_answer = event.get("response", "")
                     elif ev_type in {"plan", "step_complete", "status"}:

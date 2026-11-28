@@ -18,7 +18,8 @@ from app.config import Settings
 
 
 @pytest.fixture(autouse=True)
-async def close_test_registries(monkeypatch):
+async def close_test_registries(monkeypatch, tmp_path):
+    monkeypatch.setattr(Settings, "mcp_servers_file", property(lambda _: tmp_path / "mcp_servers.json"))
     registries = []
     original = MCPToolRegistry.__init__
 
@@ -112,7 +113,7 @@ async def test_discovery_failure_does_not_block_knowledge_chat(monkeypatch):
     service = module.RagAgentService()
     assert await service.query("Pod Pending", "test-degraded") == "知识库回答"
     assert {item.name for item in build.call_args.kwargs["tools"]} == {
-        "retrieve_knowledge", "get_current_time",
+        "retrieve_knowledge", "get_current_time", "search_web",
     }
     assert "尚不可用" in graph.ainvoke.call_args.kwargs["input"]["messages"][0].content
 
@@ -174,7 +175,7 @@ async def test_recovery_rebuilds_agent_tools_and_keeps_checkpointer(monkeypatch)
     assert first is not second
     assert build.call_args.kwargs["checkpointer"] is checkpointer
     assert {item.name for item in build.call_args.kwargs["tools"]} == {
-        "retrieve_knowledge", "get_current_time", "cls_query", "monitor_query",
+        "retrieve_knowledge", "get_current_time", "search_web", "cls_query", "monitor_query",
     }
 
 
@@ -188,7 +189,8 @@ async def test_runtime_disconnect_removes_only_failed_service():
     assert result.isError
     assert [item.name for item in registry.snapshot()[1]] == ["monitor_query"]
     states = {item["name"]: item for item in registry.status()["servers"]}
-    assert states["cls"]["tools"] == ["cls_query"]
+    assert states["cls"]["tools"] == []
+    assert states["monitor"]["tools"] == ["monitor_query"]
 
 
 @pytest.mark.asyncio
@@ -237,7 +239,9 @@ async def test_status_api_reads_snapshot_and_refresh_does_not_wait(monkeypatch):
         status=Mock(return_value={"servers": []}), start=AsyncMock(), request_refresh=Mock()
     )
     monkeypatch.setattr(tools, "mcp_registry", registry)
-    assert (await tools.tools_status())["data"] == {"servers": []}
+    data = (await tools.tools_status())["data"]
+    assert data["servers"] == []
+    assert isinstance(data["pi"]["servers"], list)
     response = await tools.refresh_tools()
     assert response.status_code == 202
     registry.request_refresh.assert_called_once()

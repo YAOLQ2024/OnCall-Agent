@@ -1384,7 +1384,10 @@ class OnCallAegntApp {
                                         }
                                         if (assistantMessageElement) {
                                             const messageContent = assistantMessageElement.querySelector('.message-content');
-                                            messageContent.innerHTML = this.renderMarkdown('错误: ' + (sseMessage.data || '未知错误'));
+                                            const partial = sseMessage.diagnosis?.report;
+                                            const reason = sseMessage.data || '未知错误';
+                                            const message = partial ? `${partial}\n\n**运行中断：** ${reason}` : `错误：${reason}`;
+                                            messageContent.innerHTML = this.renderMarkdown(message);
                                         }
                                         return;
                                     }
@@ -2205,7 +2208,14 @@ class OnCallAegntApp {
                                             this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
                                             return;
                                         } else if (sseMessage.type === 'error') {
-                                            throw new Error(sseMessage.data || sseMessage.message || '智能运维分析失败');
+                                            const reason = sseMessage.data || sseMessage.message || '未知错误';
+                                            const partial = sseMessage.diagnosis?.report;
+                                            if (partial) {
+                                                const report = `${partial}\n\n**运行中断：** ${reason}`;
+                                                this.updateAIOpsMessage(loadingMessageElement, report, []);
+                                                return;
+                                            }
+                                            throw new Error(`智能运维分析失败：${reason}`);
                                         }
                                     } else {
                                         fullResponse += rawData;

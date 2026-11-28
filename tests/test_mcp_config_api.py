@@ -1,100 +1,66 @@
-"""MCP 动态配置接口与热重载测试"""
+"""MCP administration and Pi runtime configuration."""
 
 import json
-from pathlib import Path
+from unittest.mock import AsyncMock
+
 import pytest
-from fastapi import FastAPI, Depends
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import auth, tools
-from app.config import config
+from app.config import Settings, config
 from app.storage.session_db import SessionDatabaseManager
+
+APPROVED = "https://monitor.example.invalid/mcp"
 
 
 @pytest.fixture
 def mcp_api(tmp_path, monkeypatch):
     sessions = SessionDatabaseManager(str(tmp_path / "test_sessions.db"))
     monkeypatch.setattr(auth, "session_db_manager", sessions)
-    
-    test_json_file = tmp_path / "mcp_servers.json"
-    monkeypatch.setattr(config, "mcp_servers_file", test_json_file)
-
+    path = tmp_path / "mcp_servers.json"
+    monkeypatch.setattr(Settings, "mcp_servers_file", property(lambda _: path))
+    monkeypatch.setattr(config, "mcp_approved_remote_urls", [APPROVED])
+    monkeypatch.setattr(tools.mcp_registry, "reload_config", AsyncMock())
+    monkeypatch.setattr(tools.aiops_service, "_pi_mcp_inventory", None)
     app = FastAPI()
-    app.include_router(
-        tools.router,
-        prefix="/api",
-        dependencies=[Depends(auth.resolve_user_id)],
-    )
-    return app, test_json_file
+    app.include_router(tools.router, prefix="/api", dependencies=[Depends(auth.resolve_user_id)])
+    return TestClient(app), path
 
 
-def auth_headers():
-    token = auth.create_access_token("sre_alice", "sre")
-    return {"Authorization": f"Bearer {token}"}
+def auth_headers(user="admin", role="admin"):
+    return {"Authorization": f"Bearer {auth.create_access_token(user, role)}"}
 
 
-def test_get_config_when_empty(mcp_api):
-    app, test_json_file = mcp_api
-    with TestClient(app) as client:
-        res = client.get("/api/tools/config", headers=auth_headers())
-        assert res.status_code == 200
-        data = res.json()["data"]
-        assert "servers" in data["status"]
-        assert data["parsed"] == {}
+def test_non_admin_can_see_status_but_cannot_read_or_manage_config(mcp_api):
+    client, path = mcp_api
+    headers = auth_headers("sre_alice", "admin")
+    assert client.get("/api/tools/status", headers=headers).status_code == 200
+    assert client.get("/api/tools/config", headers=headers).status_code == 403
+    assert client.post("/api/tools/config", headers=headers, json={"config": {}}).status_code == 403
+    assert client.post("/api/tools/refresh", headers=headers).status_code == 403
+    assert not path.exists()
 
 
-def test_save_and_update_mcp_config(mcp_api):
-    app, test_json_file = mcp_api
-    with TestClient(app) as client:
-        payload = {
-            "mcpServers": {
-                "custom-echo": {
-                    "transport": "stdio",
-                    "command": "python",
-                    "args": ["-c", "print('hello')"]
-                }
-            }
-        }
-        res = client.post(
-            "/api/tools/config",
-            headers=auth_headers(),
-            json={"content": json.dumps(payload)}
-        )
-        assert res.status_code == 200
-        assert test_json_file.exists()
+def test_web_connector_requires_approved_remote_and_preserves_local_configuration(mcp_api):
+    client, path = mcp_api
+    provisioned = {"local": {"transport": "stdio", "command": "trusted-server"}}
+    path.write_text(json.dumps({"mcpServers": provisioned}), encoding="utf-8")
+    headers = auth_headers()
+    for entry in ({"transport": "stdio"}, {"url": "https://unapproved.example.invalid/mcp"}):
+        assert client.post("/api/tools/servers", headers=headers, json={"name": "remote", "server": entry}).status_code == 400
+    assert client.post("/api/tools/config", headers=headers, json={"config": {}}).status_code == 400
+    assert client.delete("/api/tools/servers/local", headers=headers).status_code == 400
+    response = client.post("/api/tools/servers", headers=headers, json={"name": "remote", "server": {"url": APPROVED}})
+    assert response.status_code == 200
+    remote = next(s for s in response.json()["data"]["pi"]["servers"] if s["name"] == "remote")
+    assert remote["status"] == "pending"
+    assert config.pi_remote_mcp_servers()["remote"]["url"] == APPROVED
 
-        # 读取验证
-        get_res = client.get("/api/tools/config", headers=auth_headers())
-        assert "custom-echo" in get_res.json()["data"]["parsed"]["mcpServers"]
-
-
-def test_add_and_delete_server(mcp_api):
-    app, test_json_file = mcp_api
-    with TestClient(app) as client:
-        # 添加单个服务
-        res = client.post(
-            "/api/tools/servers",
-            headers=auth_headers(),
-            json={
-                "name": "weather-test",
-                "server": {
-                    "transport": "stdio",
-                    "command": "python",
-                    "args": ["test.py"]
-                }
-            }
-        )
-        assert res.status_code == 200
-
-        # 删除该服务
-        del_res = client.delete(
-            "/api/tools/servers/weather-test",
-            headers=auth_headers()
-        )
-        assert del_res.status_code == 200
-
-        # 再次读取验证
-        get_res = client.get("/api/tools/config", headers=auth_headers())
-        parsed = get_res.json()["data"]["parsed"]
-        servers = parsed.get("mcpServers", parsed)
-        assert "weather-test" not in servers
+    tools.aiops_service._pi_mcp_inventory = (config.pi_remote_mcp_servers(), ["mcp__remote__query"])
+    response = client.get("/api/tools/status", headers=headers)
+    remote = next(s for s in response.json()["data"]["pi"]["servers"] if s["name"] == "remote")
+    assert remote["status"] == "available"
+    assert remote["tools"] == ["mcp__remote__query"]
+    assert client.delete("/api/tools/servers/remote", headers=headers).status_code == 200
+    assert config.read_custom_mcp_config() == {"mcpServers": provisioned}

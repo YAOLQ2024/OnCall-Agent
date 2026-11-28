@@ -8,21 +8,8 @@ MCP 工具智能冲突消歧单元测试 (Option A)
 5. 复制工具的不变性与独立性
 """
 
-import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
-
-# 确保在任意环境下均可独立执行测试
-sys.modules.setdefault("langchain_mcp_adapters", MagicMock())
-sys.modules.setdefault("langchain_mcp_adapters.client", MagicMock())
-sys.modules.setdefault("langchain_mcp_adapters.tools", MagicMock())
-sys.modules.setdefault("langsmith", MagicMock())
-sys.modules.setdefault("loguru", MagicMock())
-sys.modules.setdefault("mcp", MagicMock())
-sys.modules.setdefault("mcp.types", MagicMock())
-sys.modules.setdefault("app.core.tracing", MagicMock())
-sys.modules.setdefault("app.config", MagicMock())
 
 from app.agent.mcp_client import disambiguate_tools, LOCAL_TOOL_NAMES, _clone_tool_with_name
 

@@ -6,7 +6,10 @@
 from typing import Dict, Any, Optional
 from pathlib import Path
 import json
+import os
+import re
 import sys
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -121,6 +124,55 @@ class Settings(BaseSettings):
     compactor_model: str = "qwen3.8-flash"
     compactor_timeout: float = Field(default=15.0, gt=0, le=60)
 
+    # 通用 OpenAI 兼容 LLM 网关配置（切换任意厂商/任意模型，只改 .env 这 3 行即可，零代码改动）
+    llm_api_base: str = "https://api.deepseek.com/v1"
+    llm_api_key: str = ""
+    llm_model: str = "deepseek-flash"
+    llm_judge_model: str = ""
+
+    # 兼容保留：DeepSeek 官方独立配置项（若未填 LLM_API_KEY 可自动回退）
+    deepseek_api_key: str = ""
+    deepseek_api_base: str = "https://api.deepseek.com/v1"
+
+    # Pi Agent Harness 配置
+    pi_harness_enabled: bool = True
+    pi_provider_name: str = "openai-compat"
+    pi_main_model: str = ""
+    pi_fast_model: str = ""
+    pi_alt_model: str = "kimi-k3.1-pro"
+    pi_omni_fast_model: str = "qwen3.8-omni-flash"
+    pi_eval_judge_model: str = ""
+    pi_max_steps: int = Field(default=15, ge=1, le=50)
+    pi_max_tokens: int = Field(default=150_000, ge=1000, le=500_000)
+    pi_max_wall_seconds: float = Field(default=120.0, gt=5, le=600)
+    pi_artifact_offload_chars: int = Field(default=4000, ge=500, le=100_000)
+    pi_max_concurrency: int = Field(default=4, ge=1, le=32)
+    pi_sandboxes_dir: str = "data/sandboxes"
+    pi_agent_dir: str = ".pi/agent"
+    pi_bin_path: str = ""
+    oncall_require_live_data: bool = False
+
+    @property
+    def effective_pi_model(self) -> str:
+        """统一主模型解析优先级：LLM_MODEL -> PI_MAIN_MODEL -> PI_FAST_MODEL -> deepseek-flash。"""
+        return (self.llm_model or self.pi_main_model or self.pi_fast_model or "deepseek-flash").strip()
+
+    @property
+    def effective_judge_model(self) -> str:
+        """统一裁判模型解析优先级：LLM_JUDGE_MODEL -> PI_EVAL_JUDGE_MODEL -> effective_pi_model。"""
+        return (self.llm_judge_model or self.pi_eval_judge_model or self.effective_pi_model).strip()
+
+    def get_provider_api_config(self, provider: Optional[str] = None) -> tuple[str, str]:
+        """按 provider 返回对应的 OpenAI 兼容 (api_base, api_key)。"""
+        target = (provider or self.pi_provider_name or "openai-compat").strip().lower()
+        if target in {"openai-compat", "openai", "universal", ""}:
+            base = (self.llm_api_base or self.deepseek_api_base or self.qwen_api_base).strip()
+            key = (self.llm_api_key or self.deepseek_api_key).strip()
+            return base, key
+        if target in {"deepseek", "deepseek-official"}:
+            return self.deepseek_api_base.strip(), (self.deepseek_api_key or self.llm_api_key).strip()
+        return self.qwen_api_base.strip(), self.qwen_api_key.strip()
+
     @model_validator(mode="after")
     def validate_rag_chunks(self) -> "Settings":
         if not self.rag_child_chunk_size < self.rag_parent_chunk_size:
@@ -138,6 +190,7 @@ class Settings(BaseSettings):
     mcp_cls_url: str = "http://localhost:8003/mcp"
     mcp_monitor_transport: str = "streamable-http"
     mcp_monitor_url: str = "http://localhost:8004/mcp"
+    mcp_approved_remote_urls: list[str] = Field(default_factory=list)
 
     @property
     def mcp_servers_file(self) -> Path:
@@ -157,8 +210,53 @@ class Settings(BaseSettings):
 
     def write_custom_mcp_config(self, data: Dict[str, Any]) -> None:
         """保存外部 mcp_servers.json 文件"""
-        with open(self.mcp_servers_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        target = self.mcp_servers_file
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.close()
+                os.replace(temp, target)
+            finally:
+                stream.close()
+                temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def custom_mcp_entries(data: Dict[str, Any]) -> Dict[str, Any]:
+        entries = data.get("mcpServers", data)
+        if not isinstance(entries, dict):
+            raise ValueError("mcpServers 必须是对象")
+        return entries
+
+    def approved_remote_mcp_entry(self, name: str, entry: Any) -> dict[str, str]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name.lower() in {"cls", "monitor"}:
+            raise ValueError("MCP 服务名无效或由内置服务保留")
+        if not isinstance(entry, dict) or entry.keys() - {"transport", "url"}:
+            raise ValueError("页面仅接受经批准的 Streamable HTTP 地址")
+        url = entry.get("url")
+        if entry.get("transport", "streamable-http") != "streamable-http" or not isinstance(url, str):
+            raise ValueError("页面仅接受经批准的 Streamable HTTP 地址")
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password or parsed.fragment
+            or url not in self.mcp_approved_remote_urls
+        ):
+            raise ValueError("MCP 地址未获服务端批准")
+        return {"transport": "streamable-http", "url": url}
+
+    def pi_remote_mcp_servers(self) -> dict[str, dict[str, Any]]:
+        servers = {}
+        for name, entry in self.custom_mcp_entries(self.read_custom_mcp_config()).items():
+            try:
+                normalized = self.approved_remote_mcp_entry(name, entry)
+            except ValueError:
+                continue
+            servers[name] = {
+                "type": normalized["transport"], "url": normalized["url"],
+                "exposure": "direct", "timeout": self.mcp_tool_timeout,
+            }
+        return servers
 
     @property
     def mcp_servers(self) -> Dict[str, Dict[str, Any]]:
@@ -204,7 +302,7 @@ class Settings(BaseSettings):
 
         if isinstance(custom_servers, dict):
             for name, conn in custom_servers.items():
-                if not isinstance(conn, dict):
+                if not isinstance(conn, dict) or name.lower() in servers:
                     continue
                 server_entry = dict(conn)
                 transport = server_entry.get("transport")

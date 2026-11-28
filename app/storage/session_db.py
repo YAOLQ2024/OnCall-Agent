@@ -371,6 +371,10 @@ class SessionDatabaseManager:
             """, (title, datetime.now().isoformat(), session_id, uid))
             return cursor.rowcount > 0
 
+    def pi_session_owners(self) -> list[tuple[str, str]]:
+        with self._get_connection() as conn:
+            return [(row[0], row[1]) for row in conn.execute("SELECT user_id, session_id FROM sessions")]
+
     def delete_session(self, session_id: str, user_id: Optional[str] = None) -> bool:
         """删除指定会话及关联的所有历史消息（级联删除）。"""
         uid = user_id or self._current_user_id

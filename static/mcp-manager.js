@@ -20,6 +20,8 @@
         dialog: null,
         currentTab: 'servers',
         serversData: [],
+        piServers: [],
+        canManage: false,
         toolsData: [],
         rawJson: '',
 
@@ -52,21 +54,10 @@
                 }
             });
 
-            // 传输协议切换联动表单
-            const transportSelect = document.getElementById('mcpTransport');
-            const stdioFields = document.getElementById('mcpStdioFields');
-            const httpFields = document.getElementById('mcpHttpFields');
-            if (transportSelect && stdioFields && httpFields) {
-                transportSelect.addEventListener('change', () => {
-                    if (transportSelect.value === 'stdio') {
-                        stdioFields.hidden = false;
-                        httpFields.hidden = true;
-                    } else {
-                        stdioFields.hidden = true;
-                        httpFields.hidden = false;
-                    }
-                });
-            }
+            document.getElementById('mcpServersList')?.addEventListener('click', (event) => {
+                const name = event.target.closest('[data-remove-server]')?.dataset.removeServer;
+                if (name) this.handleDeleteServer(name);
+            });
 
             // 表单提交：添加新服务
             const addForm = document.getElementById('mcpAddForm');
@@ -162,6 +153,15 @@
             try {
                 let statusData = null;
                 const res = await this.fetchApi('/api/tools/config');
+                this.canManage = res.ok;
+                this.rawJson = '';
+                for (const id of ['mcpAddTab', 'mcpJsonTab', 'mcpRefreshAllBtn']) {
+                    const button = document.getElementById(id);
+                    if (button) button.hidden = !this.canManage;
+                }
+                if (!this.canManage && ['add', 'json'].includes(this.currentTab)) {
+                    this.switchTab('servers');
+                }
                 if (res.ok) {
                     const data = await res.json();
                     if (data.code === 200 && data.data) {
@@ -181,6 +181,7 @@
 
                 if (statusData) {
                     this.serversData = statusData.servers || [];
+                    this.piServers = statusData.pi?.servers || [];
 
                     // 抽取聚合所有工具
                     const tools = [];
@@ -224,16 +225,20 @@
             const listEl = document.getElementById('mcpServersList');
             if (!listEl) return;
 
-            if (!this.serversData || this.serversData.length === 0) {
+            if (!this.serversData.length && !this.piServers.length) {
                 listEl.innerHTML = '<p class="mcp-helper-text" style="padding: 16px; text-align: center;">尚未检测到任何已挂载的 MCP 探针</p>';
                 return;
             }
 
             const isBuiltin = (name) => name === 'cls' || name === 'monitor';
 
-            listEl.innerHTML = this.serversData.map(server => {
+            const rows = [
+                ...this.piServers.map(server => ({ ...server, runtime: 'Pi 排障', pi: true })),
+                ...this.serversData.map(server => ({ ...server, runtime: '工具注册表' })),
+            ];
+            listEl.innerHTML = rows.map(server => {
                 const statusClass = server.status || 'checking';
-                const statusLabel = statusClass === 'available' ? '就绪' : statusClass === 'unavailable' ? '不可用' : '探测中';
+                const statusLabel = statusClass === 'available' ? '就绪' : statusClass === 'unavailable' ? '未加载工具' : '待探测';
                 const toolsCount = (server.tools || []).length;
                 const toolPills = (server.tools || []).map(t => `<span class="mcp-tool-pill">🔨 ${escapeHtml(t)}</span>`).join('');
 
@@ -244,13 +249,14 @@
                                 <span class="mcp-status-dot ${statusClass}" title="${statusLabel}"></span>
                                 <span class="mcp-server-name">${escapeHtml(server.label || server.name)}</span>
                                 <span class="mcp-badge">${escapeHtml(server.name)}</span>
+                                <span class="mcp-badge">${server.runtime} · ${statusLabel}</span>
                                 <span class="mcp-badge" style="background: rgba(148, 163, 184, 0.15); color: var(--text-secondary);">${escapeHtml(server.transport || 'stdio')}</span>
                                 ${isBuiltin(server.name) ? '<span class="mcp-badge" style="background: rgba(245, 158, 11, 0.12); color: #b45309;">内置服务</span>' : ''}
                             </div>
                             <div class="mcp-card-actions">
                                 <span style="font-size: 12px; color: var(--text-muted); margin-right: 4px;">${toolsCount} 个工具可用</span>
-                                ${!isBuiltin(server.name) ? `
-                                    <button class="mcp-btn-sm mcp-btn-danger" type="button" onclick="window.McpManager.handleDeleteServer('${escapeHtml(server.name)}')">移除</button>
+                                ${this.canManage && server.pi && !isBuiltin(server.name) ? `
+                                    <button class="mcp-btn-sm mcp-btn-danger" type="button" data-remove-server="${escapeHtml(server.name)}">移除</button>
                                 ` : ''}
                             </div>
                         </div>
@@ -342,25 +348,10 @@
         async handleAddServer(e) {
             e.preventDefault();
             const name = document.getElementById('mcpServerName')?.value.trim();
-            const transport = document.getElementById('mcpTransport')?.value || 'stdio';
-
             if (!name) return;
-
-            const serverPayload = { transport };
-            if (transport === 'stdio') {
-                const command = document.getElementById('mcpCommand')?.value.trim() || 'python';
-                const argsRaw = document.getElementById('mcpArgs')?.value || '';
-                const args = argsRaw.split('\n').map(s => s.trim()).filter(Boolean);
-                serverPayload.command = command;
-                serverPayload.args = args;
-            } else {
-                const url = document.getElementById('mcpUrl')?.value.trim();
-                if (!url) {
-                    alert('请输入服务 URL');
-                    return;
-                }
-                serverPayload.url = url;
-            }
+            const url = document.getElementById('mcpUrl')?.value.trim();
+            if (!url) return;
+            const serverPayload = { transport: 'streamable-http', url };
 
             try {
                 const res = await this.fetchApi('/api/tools/servers', {
@@ -422,7 +413,7 @@
                 const data = await res.json();
                 if (res.ok && data.code === 200) {
                     if (statusEl) {
-                        statusEl.innerHTML = '<p style="color: #10b981;">✅ 配置已保存并已成功热重载！</p>';
+                    statusEl.innerHTML = '<p style="color: #10b981;">配置已保存。Pi 会在下一次排障时加载。</p>';
                     }
                     await this.loadData();
                 } else {

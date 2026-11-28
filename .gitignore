@@ -11,6 +11,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!/.pi/lib/
 lib64/
 parts/
 sdist/
@@ -94,3 +95,14 @@ data/corpus/raw/
 学习记录/
 面试复习/
 
+# Pi Agent Harness & Linux runtime
+.venv-linux/
+pi_runtime/node_modules/
+data/sandboxes/
+data/artifacts/
+evals/raw/
+evals/fixtures/
+evals/reports/
+.pi/agent/sessions/
+.pi/agent/auth.json
+.pi/agent/models-store.json

@@ -1,0 +1,57 @@
+# Production OS-level isolation image for Pi Agent Harness workers.
+#
+# Defense-in-depth boundary:
+#   Layer 1 (Application): .pi/extensions/oncall-harness.ts + .pi/lib/harness_policy.ts
+#   Layer 2 (Process Env): SandboxWorkspace.build_sanitized_env (strips unrelated secrets)
+#   Layer 3 (OS/Container): Non-root UID 10001, read-only rootfs, drop ALL Linux caps,
+#                           single-session bind mount, strict egress policy.
+
+FROM node:24-slim AS pi-runtime
+
+WORKDIR /opt/pi-runtime
+COPY pi_runtime/package.json ./
+RUN npm install --omit=dev --no-audit --no-fund \
+    && npm cache clean --force
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PI_OFFLINE=1 \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_TELEMETRY=0 \
+    ONCALL_REQUIRE_LIVE_DATA=true \
+    PI_BIN_PATH=/opt/pi-runtime/node_modules/.bin/pi
+
+# Copy Node.js runtime + pinned Pi 1.6.1 runtime from stage 1
+COPY --from=pi-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=pi-runtime /opt/pi-runtime /opt/pi-runtime
+
+# Dedicated unprivileged account (never run Pi worker as root)
+RUN groupadd --gid 10001 oncall \
+    && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home oncall \
+    && mkdir -p /app /var/lib/oncall/sandbox \
+    && chown -R oncall:oncall /app /var/lib/oncall/sandbox
+
+WORKDIR /app
+COPY --chown=oncall:oncall .pi /app/.pi
+COPY --chown=oncall:oncall mcp_servers /app/mcp_servers
+
+# Install minimal runtime deps for stdio MCP servers if needed
+RUN pip install --no-cache-dir fastmcp httpx pydantic
+
+USER 10001:10001
+WORKDIR /var/lib/oncall/sandbox
+
+# Recommended hardened invocation (see deploy/README.md):
+#   docker run --rm -i \
+#     --read-only \
+#     --cap-drop=ALL \
+#     --security-opt=no-new-privileges:true \
+#     --pids-limit=128 --memory=1g --cpus=1 \
+#     --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+#     -v /srv/oncall/sandboxes/<session_hash>:/var/lib/oncall/sandbox:rw \
+#     -e LLM_API_KEY=... -e ONCALL_REQUIRE_LIVE_DATA=true \
+#     oncall-pi-sandbox:1.6.1
+ENTRYPOINT ["/opt/pi-runtime/node_modules/.bin/pi"]
+CMD ["--help"]

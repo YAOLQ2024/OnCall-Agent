@@ -1,163 +1,125 @@
-"""页面读取工具状态、发起后台重新检测；支持外部 mcp_servers.json 的 CRUD 动态配置。"""
+"""Administrator-managed MCP configuration and runtime status."""
 
+import asyncio
 import json
-from typing import Dict, Any, Optional
-from fastapi import APIRouter, HTTPException, status
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from app.agent.mcp_client import mcp_registry
+from app.api.auth import require_admin
 from app.config import config
+from app.services.aiops_service import aiops_service
 
 router = APIRouter()
+_config_lock = asyncio.Lock()
+_admin = [Depends(require_admin)]
 
 
 class MCPConfigUpdateRequest(BaseModel):
-    content: Optional[str] = Field(default=None, description="原始 JSON 字符串")
-    config: Optional[Dict[str, Any]] = Field(default=None, description="结构化配置对象")
+    content: str | None = None
+    config: dict[str, Any] | None = None
 
 
 class MCPServerUpdateRequest(BaseModel):
-    name: str = Field(..., description="服务名称标识")
-    server: Dict[str, Any] = Field(..., description="服务配置，包含 transport、command、args 或 url")
+    name: str
+    server: dict[str, Any]
+
+
+def _tool_status() -> dict:
+    return {**mcp_registry.status(), "pi": aiops_service.pi_mcp_status()}
 
 
 @router.get("/tools/status")
 async def tools_status():
-    return {"code": 200, "message": "success", "data": mcp_registry.status()}
+    return {"code": 200, "message": "success", "data": _tool_status()}
 
 
-@router.post("/tools/refresh")
+@router.post("/tools/refresh", dependencies=_admin)
 async def refresh_tools():
     await mcp_registry.start()
     mcp_registry.request_refresh()
     return JSONResponse(status_code=202, content={
-        "code": 202, "message": "工具检测已提交，知识库问答可继续使用",
+        "code": 202, "message": "工具注册表探测已提交，Pi 工具状态会在下次排障时刷新",
     })
 
 
-@router.get("/tools/config")
+@router.get("/tools/config", dependencies=_admin)
 async def get_mcp_config():
-    """获取当前的外部 mcp_servers.json 配置内容"""
-    file_path = config.mcp_servers_file
-    raw_content = ""
-    if file_path.exists():
-        try:
-            raw_content = file_path.read_text(encoding="utf-8")
-        except Exception as e:
-            raw_content = ""
     parsed = config.read_custom_mcp_config()
     return {
         "code": 200,
         "message": "success",
         "data": {
-            "raw": raw_content or json.dumps(parsed, ensure_ascii=False, indent=2),
+            "raw": json.dumps(parsed, ensure_ascii=False, indent=2),
             "parsed": parsed,
-            "file_path": str(file_path),
-            "status": mcp_registry.status(),
-        }
+            "file_path": str(config.mcp_servers_file),
+            "status": _tool_status(),
+        },
     }
 
 
-@router.post("/tools/config")
-async def save_mcp_config(req: MCPConfigUpdateRequest):
-    """保存或全量更新 mcp_servers.json，并热重载 MCP 服务"""
-    target_dict = {}
-    if req.content is not None:
+async def _save_entries(current: dict, proposed: dict):
+    """Preserve provisioned connectors and validate every change made through the web."""
+    for name, entry in current.items():
+        if name in proposed and entry == proposed[name]:
+            continue
         try:
-            parsed = json.loads(req.content)
-            if not isinstance(parsed, dict):
-                raise ValueError("JSON 根节点必须是一个字典对象 (例如 {'mcpServers': {...}})")
-            target_dict = parsed
-        except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"无效的 JSON 格式: {str(e)}"
-            )
-    elif req.config is not None:
-        target_dict = req.config
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="必须提供 content 或 config 参数"
-        )
+            config.approved_remote_mcp_entry(name, entry)
+        except ValueError:
+            raise HTTPException(400, detail=f"服务 {name} 由服务端维护") from None
 
-    # 写入文件
+    normalized = {}
+    seen = set()
+    for name, entry in proposed.items():
+        key = name.replace("-", "_").lower()
+        if key in seen:
+            raise HTTPException(400, detail="MCP 服务名称重复")
+        seen.add(key)
+        if name in current and entry == current[name]:
+            normalized[name] = entry
+            continue
+        try:
+            normalized[name] = config.approved_remote_mcp_entry(name, entry)
+        except ValueError as error:
+            raise HTTPException(400, detail=str(error)) from None
+
     try:
-        config.write_custom_mcp_config(target_dict)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"写入配置文件失败: {str(e)}"
-        )
-
-    # 触发 MCP 服务热重载
-    updated_status = await mcp_registry.reload_config()
-
-    return {
-        "code": 200,
-        "message": "MCP 配置已成功保存并热重载",
-        "data": updated_status
-    }
+        config.write_custom_mcp_config({"mcpServers": normalized})
+    except OSError:
+        raise HTTPException(500, detail="保存 MCP 配置文件失败") from None
+    await mcp_registry.reload_config()
+    return {"code": 200, "message": "MCP 配置已保存，Pi 会在下次排障时加载", "data": _tool_status()}
 
 
-@router.post("/tools/servers")
+@router.post("/tools/config", dependencies=_admin)
+async def save_mcp_config(req: MCPConfigUpdateRequest):
+    try:
+        proposed = json.loads(req.content) if req.content is not None else req.config
+        if not isinstance(proposed, dict):
+            raise ValueError("配置根节点必须是对象")
+        entries = config.custom_mcp_entries(proposed)
+    except ValueError as error:
+        raise HTTPException(400, detail=str(error)) from None
+
+    async with _config_lock:
+        current = config.custom_mcp_entries(config.read_custom_mcp_config())
+        return await _save_entries(current, entries)
+
+
+@router.post("/tools/servers", dependencies=_admin)
 async def add_or_update_server(req: MCPServerUpdateRequest):
-    """添加或更新单个 MCP 服务配置"""
-    raw = config.read_custom_mcp_config()
-    # 统一使用 mcpServers 包裹结构（保持与 Cline / Claude Desktop 完全互通）
-    if "mcpServers" not in raw or not isinstance(raw["mcpServers"], dict):
-        raw = {"mcpServers": raw}
-
-    raw["mcpServers"][req.name] = req.server
-
-    try:
-        config.write_custom_mcp_config(raw)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"保存配置文件失败: {str(e)}"
-        )
-
-    updated_status = await mcp_registry.reload_config()
-    return {
-        "code": 200,
-        "message": f"服务 '{req.name}' 配置已更新并重载",
-        "data": updated_status
-    }
+    async with _config_lock:
+        current = config.custom_mcp_entries(config.read_custom_mcp_config())
+        return await _save_entries(current, {**current, req.name: req.server})
 
 
-@router.delete("/tools/servers/{server_name}")
+@router.delete("/tools/servers/{server_name}", dependencies=_admin)
 async def delete_server(server_name: str):
-    """从外部配置中删除指定的 MCP 服务"""
-    raw = config.read_custom_mcp_config()
-    deleted = False
-
-    if "mcpServers" in raw and isinstance(raw["mcpServers"], dict):
-        if server_name in raw["mcpServers"]:
-            del raw["mcpServers"][server_name]
-            deleted = True
-    elif server_name in raw:
-        del raw[server_name]
-        deleted = True
-
-    if not deleted:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"未在自定义配置中找到服务 '{server_name}'（内置服务不支持从自定义配置中删除）"
-        )
-
-    try:
-        config.write_custom_mcp_config(raw)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"保存配置文件失败: {str(e)}"
-        )
-
-    updated_status = await mcp_registry.reload_config()
-    return {
-        "code": 200,
-        "message": f"服务 '{server_name}' 已成功移除并重载",
-        "data": updated_status
-    }
+    async with _config_lock:
+        current = config.custom_mcp_entries(config.read_custom_mcp_config())
+        if server_name not in current:
+            raise HTTPException(404, detail="未在自定义配置中找到服务")
+        return await _save_entries(current, {name: entry for name, entry in current.items() if name != server_name})

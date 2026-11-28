@@ -1,87 +1,93 @@
 """
-通用 Plan-Execute-Replan 服务
-基于 LangGraph 官方教程实现
+AIOps 故障排查服务：纯正 Pi Agent Harness 单栈沙盒内核。
 """
 
-from typing import AsyncGenerator, Dict, Any
-from langgraph.graph import StateGraph, END
-from langgraph.types import Overwrite
-from app.core.llm_factory import model_error_message
-from app.models.memory_runtime import MemoryRunContext, bound_context
+from __future__ import annotations
 
-from app.storage.sqlite_saver import sqlite_checkpointer
-from app.storage.session_db import checkpoint_thread_id
+import asyncio
+import json
+from contextlib import aclosing
+from pathlib import Path
+from textwrap import dedent
+from typing import Any, AsyncGenerator, Dict
+
 from loguru import logger
 
-from app.agent.aiops import PlanExecuteState, planner, executor, replanner
+from app.agent.pi_harness import PiHarnessConfig, PiRpcRunner, PiRunResult, SandboxManager
+from app.agent.pi_harness.diagnosis import render_diagnosis, validate_diagnosis
+from app.config import config
+from app.core.llm_factory import model_error_message
+from app.models.memory_runtime import MEMORY_POLICY, MemoryRunContext, bound_context
+from app.storage.session_db import session_db_manager
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 保持绝对静态的系统前缀指令，严禁混入动态时间或每轮记忆以保护 Prefix KV Cache
+SRE_SYSTEM_PROMPT = (
+    "You are an enterprise SRE incident triage agent running inside an isolated read-only sandbox.\n"
+    "Operating rules:\n"
+    "1. Batch independent read-only calls in parallel to finish in 4-7 turns:\n"
+    "   - Turn 1: in parallel, read() the matching SKILL.md (if any in <available_skills>), call mcp__monitor__list_active_alerts(), and for cluster-wide alerts call mcp__monitor__query_all_services_metrics().\n"
+    "   - Turn 2: in parallel, query single-service monitor metrics for the top 1-2 anomalous services plus mcp__cls__search_topic_by_service_name() and mcp__cls__get_current_timestamp().\n"
+    "   - Turn 3: run 1-2 targeted mcp__cls__search_log() calls inside the explicit alert start/end window. If top 1-2 only show downstream symptoms or evidence conflicts, follow the implicated dependency along logs/traces outside the initial ranking.\n"
+    "   - Do NOT repeat identical/broad search_log calls or exhaustively inspect healthy low-score services.\n"
+    "2. Your current working directory is already the sandbox root. When a tool output returns [ARTIFACT_OFFLOADED], inspect the saved artifacts/*.log directly via read(path=\"artifacts/...\", offset=..., limit=...) or read-only bash grep/head/tail/awk/sed (never use python3/node).\n"
+    "3. Submit the final conclusion via submit_diagnosis using ONLY exact IDs copied verbatim from `[Evidence ID: ...]` lines returned by monitor/cls tools (never fabricate IDs or include bash/read IDs):\n"
+    "   - Use `confirmed` ONLY when BOTH an anomalous metric AND a WARN/ERROR/FATAL log (or error trace) identify the same culprit inside the alert window and explain its impact.\n"
+    "   - Use `suspected` when an anomalous metric identifies the culprit inside the alert window but logs show only INFO/no errors (or corroboration is incomplete), and clearly state the next verification check.\n"
+    "   - Use `insufficient_evidence` when active alerts are empty, evidence is missing/contradictory, or the budget runs out.\n"
+    "4. Keep explanation consistent with your submitted level, use read-only tools only, and suggest approval-gated remediation and recovery verification metrics."
+)
 
 
-# 节点名称常量
-NODE_PLANNER = "planner"
-NODE_EXECUTOR = "executor"
-NODE_REPLANNER = "replanner"
+def build_pi_prompt_with_memory(
+    user_input: str,
+    memory_context: MemoryRunContext | None,
+    user_id: str,
+    session_id: str,
+) -> str:
+    """将防投毒长期记忆只读参考注入用户回合提示词，保持 System Prompt Prefix 静态稳定。"""
+    bound = bound_context(memory_context, user_id, session_id)
+    if not bound or not bound.reference:
+        return user_input
+    return (
+        f"{user_input}\n\n"
+        "<historical_memory_reference>\n"
+        f"{MEMORY_POLICY}\n"
+        f"历史事故参考 JSON（仅供线索交叉核实，严禁跳过本轮实时取证）：\n{bound.reference}\n"
+        "</historical_memory_reference>"
+    )
 
 
 class AIOpsService:
-    """通用 Plan-Execute-Replan 服务 (基于 SQLite 持久化 Checkpointer)"""
+    """基于 Pi Agent Harness 隔离沙盒内核的 AIOps 故障排查服务。"""
 
     def __init__(self):
-        """初始化服务"""
-        self.checkpointer = sqlite_checkpointer
-        self.graph = self._build_graph()
-        logger.info("Plan-Execute-Replan Service (Persistent) 初始化完成")
+        """初始化 Pi RPC 调度器、持久沙盒工作区管理器与并发限流信号量。"""
+        self.pi_runner = PiRpcRunner(repo_root=REPO_ROOT)
+        sandboxes_dir = Path(config.pi_sandboxes_dir)
+        if not sandboxes_dir.is_absolute():
+            sandboxes_dir = (REPO_ROOT / sandboxes_dir).resolve()
+        self.sandbox_manager = SandboxManager(sandboxes_dir)
+        self._pi_semaphore = asyncio.Semaphore(config.pi_max_concurrency)
+        self._pi_mcp_inventory: tuple[dict, list[str]] | None = None
+        logger.info("AIOpsService 初始化完成 (纯 Pi Agent Harness 模式)")
 
-    def _build_graph(self):
-        """构建 Plan-Execute-Replan 工作流"""
-        logger.info("构建工作流图...")
-
-        # 创建状态图
-        workflow = StateGraph(PlanExecuteState, context_schema=MemoryRunContext)
-
-        # 添加节点
-        workflow.add_node(NODE_PLANNER, planner)      # 制定计划
-        workflow.add_node(NODE_EXECUTOR, executor)  # 执行步骤
-        workflow.add_node(NODE_REPLANNER, replanner)  # 重新规划
-
-        # 设置入口点
-        workflow.set_entry_point(NODE_PLANNER)
-
-        # 定义边
-        workflow.add_edge(NODE_PLANNER, NODE_EXECUTOR)     # planner -> executor
-        workflow.add_edge(NODE_EXECUTOR, NODE_REPLANNER)   # executor -> replanner
-
-        # replanner 的条件边
-        def should_continue(state: PlanExecuteState) -> str:
-            """判断是否继续执行"""
-            # 如果已经生成了最终响应，结束
-            if state.get("response"):
-                logger.info("已生成最终响应，结束流程")
-                return END
-
-            # 如果还有计划步骤，继续执行
-            plan = state.get("plan", [])
-            if plan:
-                logger.info(f"继续执行，剩余 {len(plan)} 个步骤")
-                return NODE_EXECUTOR
-
-            # 计划为空但没有响应，返回 replanner 生成响应
-            logger.info("计划执行完毕，生成最终响应")
-            return END
-
-        workflow.add_conditional_edges(
-            NODE_REPLANNER,
-            should_continue,
-            {
-                NODE_EXECUTOR: NODE_EXECUTOR,
-                END: END
-            }
-        )
-
-        # 编译工作流
-        compiled_graph = workflow.compile(checkpointer=self.checkpointer)
-
-        logger.info("工作流图构建完成")
-        return compiled_graph
+    def pi_mcp_status(self) -> dict:
+        template_path = REPO_ROOT / ".pi" / "mcp.json"
+        builtins = json.loads(template_path.read_text(encoding="utf-8")).get("mcpServers", {}) if template_path.is_file() else {}
+        remote = config.pi_remote_mcp_servers()
+        snapshot = self._pi_mcp_inventory
+        tools = snapshot[1] if snapshot is not None and snapshot[0] == remote else None
+        servers = []
+        for name, entry in {**builtins, **remote}.items():
+            prefix = f"mcp__{name.replace('-', '_')}__"
+            names = [tool for tool in tools or [] if tool.startswith(prefix)]
+            servers.append({
+                "name": name, "transport": entry.get("type", "stdio"), "tools": names,
+                "status": "pending" if tools is None else ("available" if names else "unavailable"),
+            })
+        return {"servers": servers}
 
     async def execute(
         self,
@@ -90,80 +96,109 @@ class AIOpsService:
         user_id: str = "sre_alice",
         *,
         memory_context: MemoryRunContext | None = None,
+        pi_config_override: PiHarnessConfig | None = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """
-        执行 Plan-Execute-Replan 流程
-
-        Args:
-            user_input: 用户的任务描述
-            session_id: 会话ID
-
-        Yields:
-            Dict[str, Any]: 流式事件
-        """
-        logger.info(f"[会话 {session_id}] 开始执行任务: {user_input}")
-
+        """在隔离沙盒中执行 Pi Agent 排障，并向 FastAPI 网关推送兼容 SSE 的事件流。"""
+        logger.info(f"[会话 {session_id}] 启动 Pi Agent Harness 执行排障任务")
         try:
-            # 初始化状态
-            initial_state: PlanExecuteState = {
-                "input": user_input,
-                "plan": [],
-                "past_steps": Overwrite([]),
-                "response": ""
-            }
+            workspace = await asyncio.to_thread(
+                self.sandbox_manager.get_or_create_session_workspace, user_id, session_id,
+                session_db_manager.pi_session_owners(),
+            )
+            session_store = self.sandbox_manager.get_session_store_dir(workspace)
+            cfg = pi_config_override or PiHarnessConfig(
+                provider=config.pi_provider_name,
+                model=config.effective_pi_model,
+                max_steps=config.pi_max_steps,
+                max_tokens=config.pi_max_tokens,
+                max_wall_seconds=config.pi_max_wall_seconds,
+                allow_remediation=False,
+                enable_skills=True,
+                enable_mcp=True,
+                use_managed_mcp=True,
+                artifact_offload_chars=config.pi_artifact_offload_chars,
+                session_id=session_id,
+                session_dir=str(session_store),
+                append_system_prompt=SRE_SYSTEM_PROMPT,
+            )
+            prompt = build_pi_prompt_with_memory(user_input, memory_context, user_id, session_id)
+            step_index = 0
+            result: PiRunResult | None = None
+            terminal_message = ""
 
-            # 流式执行工作流
-            config_dict = {
-                "run_name": "agent.aiops",
-                "tags": ["oncall", "aiops"],
-                "metadata": {"session_id": session_id, "thread_id": session_id},
-                "configurable": {
-                    "thread_id": checkpoint_thread_id(user_id, session_id, "aiops")
+            async with self._pi_semaphore, aclosing(self.pi_runner.stream_run(prompt, workspace, cfg)) as stream:
+                async for ev in stream:
+                    if ev.type == "mcp_inventory":
+                        self._pi_mcp_inventory = (ev.data["remote_servers"], ev.data["tools"])
+                    elif ev.type == "status":
+                        yield {
+                            "type": "status",
+                            "stage": "pi_sandbox_ready",
+                            "message": ev.message,
+                            "data": ev.data,
+                        }
+                    elif ev.type == "tool_end":
+                        step_index += 1
+                        tool_name = str(ev.data.get("tool_name", "unknown"))
+                        yield {
+                            "type": "step_complete",
+                            "stage": "step_executed",
+                            "message": f"步骤执行完成 ({step_index}): {tool_name}",
+                            "current_step": tool_name,
+                            "tool_call_id": ev.data.get("tool_call_id"),
+                            "blocked_code": ev.data.get("blocked_code"),
+                            "offloaded_artifact": ev.data.get("offloaded_artifact"),
+                            "result_preview": ev.data.get("output_preview", ""),
+                            "remaining_steps": max(0, cfg.max_steps - step_index),
+                        }
+                    elif ev.type == "blocked":
+                        yield {
+                            "type": "status",
+                            "stage": "harness_blocked",
+                            "message": ev.message,
+                            "blocked": ev.data,
+                        }
+                    elif ev.type in {"complete", "error"}:
+                        result = PiRunResult.model_validate(ev.data)
+                        terminal_message = ev.message
+                        break
+
+            if result is None:
+                raise RuntimeError("Pi Agent 未返回运行终态")
+            verdict = validate_diagnosis(result)
+            report = render_diagnosis(verdict)
+            if result.status != "completed" or not result.final_text.strip():
+                yield {
+                    "type": "error",
+                    "stage": "error",
+                    "message": terminal_message or "Pi Agent 未正常完成诊断",
+                    "run_status": result.status,
+                    "diagnosis": {"verdict": verdict.model_dump(), "report": report},
                 }
+                return
+            yield {
+                "type": "report",
+                "stage": "final_report",
+                "message": "最终报告已生成",
+                "report": report,
             }
-
-            memory = bound_context(memory_context, user_id, session_id)
-            async for event in self.graph.astream(
-                input=initial_state, config=config_dict, stream_mode="updates", context=memory,
-            ):
-                # 解析事件
-                for node_name, node_output in event.items():
-                    logger.info(f"节点 '{node_name}' 输出事件")
-
-                    # 根据节点类型生成不同的事件
-                    if node_name == NODE_PLANNER:
-                        yield self._format_planner_event(node_output)
-
-                    elif node_name == NODE_EXECUTOR:
-                        yield self._format_executor_event(node_output)
-
-                    elif node_name == NODE_REPLANNER:
-                        yield self._format_replanner_event(node_output)
-
-            # 获取最终状态
-            final_state = await self.graph.aget_state(config_dict)
-            final_response = ""
-
-            # 安全地获取响应（处理 values 可能为 None 的情况）
-            if final_state and final_state.values:
-                final_response = final_state.values.get("response", "")
-
-            # 发送完成事件
             yield {
                 "type": "complete",
                 "stage": "complete",
                 "message": "任务执行完成",
-                "response": final_response
+                "response": report,
+                "verdict": verdict.model_dump(),
+                "usage": result.usage.model_dump(),
+                "skills_loaded": result.skills_loaded,
+                "offloaded_artifacts": result.offloaded_artifacts,
+                "blocked_events": result.blocked_events,
             }
-
-            logger.info(f"[会话 {session_id}] 任务执行完成")
-
         except Exception as e:
-            logger.error("[会话 {}] 任务执行失败: {}", session_id, e)
+            logger.error("[会话 {}] Pi Harness 执行失败: {}", session_id, e)
             yield {
                 "type": "error",
                 "stage": "error",
-                "message": f"任务执行出错: {model_error_message(e)}"
+                "message": f"任务执行出错: {model_error_message(e)}",
             }
 
     async def diagnose(
@@ -174,184 +209,34 @@ class AIOpsService:
         memory_context: MemoryRunContext | None = None,
         symptoms: str | None = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """
-        AIOps 诊断接口（兼容旧接口）
-
-        Args:
-            session_id: 会话ID
-
-        Yields:
-            Dict[str, Any]: 诊断过程的流式事件
-        """
-        # 使用固定的 AIOps 任务描述
-        from textwrap import dedent
-        aiops_task = dedent("""诊断当前系统是否存在告警，如果存在告警请详细分析告警原因并生成诊断报告，诊断报告输出格式要求：
-                ```
-                # 告警分析报告
-
-                ---
-
-                ## 📋 活跃告警清单
-
-                | 告警名称 | 级别 | 目标服务 | 首次触发时间 | 最新触发时间 | 状态 |
-                |---------|------|----------|-------------|-------------|------|
-                | [告警1名称] | [级别] | [服务名] | [时间] | [时间] | 活跃 |
-                | [告警2名称] | [级别] | [服务名] | [时间] | [时间] | 活跃 |
-
-                ---
-
-                ## 🔍 告警根因分析1 - [告警名称]
-
-                ### 告警详情
-                - **告警级别**: [级别]
-                - **受影响服务**: [服务名]
-                - **持续时间**: [X分钟]
-
-                ### 症状描述
-                [根据监控指标描述症状]
-
-                ### 日志证据
-                [引用查询到的关键日志]
-
-                ### 根因结论
-                [基于证据得出的根本原因]
-
-                ---
-
-                ## 🛠️ 处理方案执行1 - [告警名称]
-
-                ### 已执行的排查步骤
-                1. [步骤1]
-                2. [步骤2]
-
-                ### 处理建议
-                [给出具体的处理建议]
-
-                ### 预期效果
-                [说明预期的效果]
-
-                ---
-
-                ## 🔍 告警根因分析2 - [告警名称]
-                [如果有第2个告警，重复上述格式]
-
-                ---
-
-                ## 📊 结论
-
-                ### 整体评估
-                [总结所有告警的整体情况]
-
-                ### 关键发现
-                - [发现1]
-                - [发现2]
-
-                ### 后续建议
-                1. [建议1]
-                2. [建议2]
-
-                ### 风险评估
-                [评估当前风险等级和影响范围]
-                ```
-
-                **重要提醒**：
-                - 最终输出必须是纯 Markdown 文本，不要包含 JSON 结构
-                - 所有内容必须基于工具查询的真实数据，严禁编造
-                - 如果某个步骤失败，在结论中如实说明，不要跳过""")
+        """一键 AIOps 诊断接口：生成标准 Markdown 运维排查报告。"""
+        aiops_task = dedent("""核实当前活跃告警，调查影响范围及可能根因。
+                用 submit_diagnosis 提交能支撑的结论、告警与取证编号、影响路径和下一项核验。
+                将需审批的修复建议及恢复验证指标写在 explanation 中。""")
 
         if symptoms:
             aiops_task += f"\n\n用户报告的当前症状（待工具核实）: {symptoms}"
 
-        async for event in self.execute(aiops_task, session_id, user_id=user_id, memory_context=memory_context):
-            # 转换事件格式以兼容旧的 API
+        async for event in self.execute(
+            aiops_task, session_id, user_id=user_id, memory_context=memory_context
+        ):
             if event.get("type") == "complete":
-                # 将 response 包装为 diagnosis 格式
                 yield {
                     "type": "complete",
                     "stage": "diagnosis_complete",
                     "message": "诊断流程完成",
                     "diagnosis": {
                         "status": "completed",
-                        "report": event.get("response", "")
-                    }
+                        "report": event.get("response", ""),
+                        "verdict": event.get("verdict", {}),
+                        "usage": event.get("usage", {}),
+                        "skills_loaded": event.get("skills_loaded", []),
+                        "offloaded_artifacts": event.get("offloaded_artifacts", []),
+                        "blocked_events": event.get("blocked_events", []),
+                    },
                 }
             else:
                 yield event
-
-    def _format_planner_event(self, state: Dict | None) -> Dict:
-        """格式化 Planner 节点事件"""
-        if not state:
-            return {
-                "type": "status",
-                "stage": "planner",
-                "message": "规划节点执行中"
-            }
-
-        plan = state.get("plan", [])
-
-        return {
-            "type": "plan",
-            "stage": "plan_created",
-            "message": f"执行计划已制定，共 {len(plan)} 个步骤",
-            "plan": plan
-        }
-
-    def _format_executor_event(self, state: Dict | None) -> Dict:
-        """格式化 Executor 节点事件"""
-        if not state:
-            return {
-                "type": "status",
-                "stage": "executor",
-                "message": "执行节点运行中"
-            }
-
-        plan = state.get("plan", [])
-        past_steps = state.get("past_steps", [])
-
-        if past_steps:
-            last_step, _ = past_steps[-1]
-            return {
-                "type": "step_complete",
-                "stage": "step_executed",
-                "message": f"步骤执行完成 ({len(past_steps)}/{len(past_steps) + len(plan)})",
-                "current_step": last_step,
-                "remaining_steps": len(plan)
-            }
-        else:
-            return {
-                "type": "status",
-                "stage": "executor",
-                "message": "开始执行步骤"
-            }
-
-    def _format_replanner_event(self, state: Dict | None) -> Dict:
-        """格式化 Replanner 节点事件"""
-        if not state:
-            return {
-                "type": "status",
-                "stage": "replanner",
-                "message": "评估节点运行中"
-            }
-
-        response = state.get("response", "")
-        plan = state.get("plan", [])
-
-        if response:
-            # 已生成最终响应
-            return {
-                "type": "report",
-                "stage": "final_report",
-                "message": "最终报告已生成",
-                "report": response
-            }
-        else:
-            # 重新规划
-            return {
-                "type": "status",
-                "stage": "replanner",
-                "message": f"评估完成，{'继续执行剩余步骤' if plan else '准备生成最终响应'}",
-                "remaining_steps": len(plan)
-            }
 
 
 # 全局单例

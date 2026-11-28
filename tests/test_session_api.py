@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_openai import ChatOpenAI
+from app.agent.pi_harness import PiRunResult, PiStreamEvent, SandboxManager, ToolCallTrace
 
 from app.storage.session_db import SessionDatabaseManager, checkpoint_thread_id
 from app.storage.sqlite_saver import SqliteSaver
@@ -56,7 +56,7 @@ def integrated_app(tmp_path, monkeypatch):
     memory_backend = MemoryService(MemoryDatabase(db.db_path))
     for module in (memory, chat, aiops):
         monkeypatch.setattr(module, "memory_service", memory_backend)
-    for module in (auth, sessions, chat, aiops, rag_module):
+    for module in (auth, sessions, chat, aiops, rag_module, aiops_module):
         monkeypatch.setattr(module, "session_db_manager", db)
     rag = rag_module.rag_agent_service
     monkeypatch.setattr(rag, "model", SessionModel())
@@ -71,21 +71,20 @@ def integrated_app(tmp_path, monkeypatch):
 
     monkeypatch.setattr(chat.supervisor_router, "route", route)
 
-    async def planner(state):
-        return {"plan": [state["input"]]}
-
-    async def executor(state):
-        return {"plan": [], "past_steps": [(state["plan"][0], "checked")]}
-
-    async def replanner(state):
-        return {"response": f"report: {state['input']}; steps={len(state['past_steps'])}"}
-
-    monkeypatch.setattr(aiops_module, "planner", planner)
-    monkeypatch.setattr(aiops_module, "executor", executor)
-    monkeypatch.setattr(aiops_module, "replanner", replanner)
     service = aiops_module.aiops_service
-    monkeypatch.setattr(service, "checkpointer", saver)
-    monkeypatch.setattr(service, "graph", service._build_graph())
+    monkeypatch.setattr(service, "sandbox_manager", SandboxManager(tmp_path / "sandboxes"))
+
+    async def pi_run(prompt, workspace, cfg):
+        yield PiStreamEvent(type="status", message="Pi ready")
+        tool = ToolCallTrace(tool_call_id="submit", tool_name="submit_diagnosis", args={
+            "level": "insufficient_evidence", "explanation": f"report: {prompt}; steps=1",
+        })
+        yield PiStreamEvent(type="tool_end", data=tool.model_dump())
+        result = PiRunResult(run_id=workspace.run_id, provider=cfg.provider, model=cfg.model,
+                             settled=True, status="completed", final_text="report", tool_traces=[tool])
+        yield PiStreamEvent(type="complete", data=result.model_dump())
+
+    monkeypatch.setattr(service.pi_runner, "stream_run", pi_run)
 
     # Exercise actual lifespan wiring while replacing only external infrastructure.
     monkeypatch.setattr(main.milvus_manager, "connect", Mock())
@@ -125,7 +124,7 @@ def test_all_chat_routes_persist_final_answer(integrated_app, mode, prefix):
             assert not [event for event in stream if event["type"] == "error"], stream
             if prefix == "aiops":
                 assert [event["type"] for event in stream] == ["route", "aiops_progress", "aiops_progress", "done"]
-                assert [event["data"]["type"] for event in stream[1:3]] == ["plan", "step_complete"]
+                assert [event["data"]["type"] for event in stream[1:3]] == ["status", "step_complete"]
             done = [event for event in stream if event["type"] == "done"]
             assert len(done) == 1
             answer = done[0]["data"]["answer"]
@@ -137,12 +136,17 @@ def test_all_chat_routes_persist_final_answer(integrated_app, mode, prefix):
         trace = detail["messages"][-1]["execution_trace"]
         assert trace[0]["type"] == "route"
         if prefix == "aiops":
-            assert [event["data"]["type"] for event in trace[1:]] == ["plan", "step_complete"]
+            assert [event["data"]["type"] for event in trace[1:]] == ["step_complete"]
         if mode == "chat":
             assert response.json()["data"]["execution_trace"] == trace
         assert SessionDatabaseManager(db.db_path).get_messages(sid, "sre_alice")[-1].execution_trace == trace
         assert detail["session"]["message_count"] == 2
+        if prefix == "aiops":
+            path = service.sandbox_manager.get_or_create_session_workspace("sre_alice", sid).root
+            assert path.is_dir()
         assert client.delete(f"/api/sessions/{sid}").status_code == 200
+        if prefix == "aiops":
+            assert not path.exists()
         assert client.get(f"/api/sessions/{sid}").status_code == 404
         with db._get_connection() as connection:
             assert not connection.execute("SELECT 1 FROM message_execution_traces").fetchone()
@@ -200,7 +204,7 @@ def test_worker_switch_and_standalone_aiops_history(integrated_app):
         done = [e for e in stream if e["type"] == "complete"][0]
         messages = client.get("/api/sessions/standalone").json()["data"]["messages"]
         assert messages[-1]["content"] == done["diagnosis"]["report"]
-        assert [event["data"]["type"] for event in messages[-1]["execution_trace"]] == ["plan", "step_complete"]
+        assert [event["data"]["type"] for event in messages[-1]["execution_trace"]] == ["step_complete"]
 
 
 @pytest.mark.parametrize("mode", ["chat", "chat_stream"])
@@ -220,26 +224,15 @@ def test_model_failure_leaves_no_false_answer_and_releases_lock(integrated_app, 
 
 
 @pytest.mark.parametrize("mode", ["chat", "chat_stream", "aiops"])
-def test_aiops_planner_quota_failure_reports_reason_without_saving_an_answer(integrated_app, monkeypatch, mode):
-    from app.agent.aiops import planner
-    from app.core.llm_factory import llm_factory
-    from app.services import aiops_service as aiops_module
-    from app.tools import retrieve_knowledge
-
+def test_pi_failure_reports_reason_without_saving_an_answer(integrated_app, monkeypatch, mode):
     app, db, _, _, service = integrated_app
-    monkeypatch.setattr(aiops_module, "planner", planner)
-    monkeypatch.setattr(service, "graph", service._build_graph())
-    monkeypatch.setattr(type(retrieve_knowledge), "ainvoke", AsyncMock(return_value="找到相关文档"))
-    model_requests = []
 
-    def reject_quota(request):
-        model_requests.append(request)
-        return httpx.Response(403, json={"error": {"code": "insufficient_quota", "message": "Free quota exhausted."}})
+    async def failed_run(prompt, workspace, cfg):
+        result = PiRunResult(run_id=workspace.run_id, provider=cfg.provider, model=cfg.model,
+                             status="failed", exit_code=3, errors=["Pi process exited unexpectedly"])
+        yield PiStreamEvent(type="error", message=result.errors[0], data=result.model_dump())
 
-    model = ChatOpenAI(model="qwen3.8-max", api_key="fake-test-key", base_url="https://test.invalid/v1",
-                       max_retries=0, streaming=True,
-                       http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(reject_quota)))
-    monkeypatch.setattr(llm_factory, "create_chat_model", lambda **kwargs: model)
+    monkeypatch.setattr(service.pi_runner, "stream_run", failed_run)
 
     payload = {"session_id": "quota"} if mode == "aiops" else {"Id": "quota", "Question": "aiops Pod OOMKilled"}
     with TestClient(app) as client:
@@ -252,8 +245,7 @@ def test_aiops_planner_quota_failure_reports_reason_without_saving_an_answer(int
             stream = events(response)
             assert [event["type"] for event in stream] == (["error"] if mode == "aiops" else ["route", "error"])
             message = stream[-1]["message" if mode == "aiops" else "data"]
-        assert "千问 API 可用额度已用尽" in message
-        assert len(model_requests) == 1
+        assert "Pi process exited unexpectedly" in message
         assert [message.role for message in db.get_messages("quota", "sre_alice")] == ["user"]
 
 
