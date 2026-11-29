@@ -23,6 +23,7 @@ from app.agent.supervisor import supervisor_router
 from app.core.tracing import flush_langsmith
 from app.services.memory_worker import MemoryWorker
 from app.services.webhook_service import webhook_service
+from app.services.builtin_mcp_service import builtin_mcp_service
 
 
 @asynccontextmanager
@@ -42,23 +43,24 @@ async def lifespan(app: FastAPI):
         await vector_store_manager.initialize()
         await run_in_threadpool(parent_document_service.initialize)
         await run_in_threadpool(supervisor_router.initialize)
-        await mcp_registry.start()
-        logger.info("✅ Milvus 连接成功")
-        logger.info("=" * 60)
-        service = memory.memory_service
-        worker = MemoryWorker(service.jobs, service.vectors, config)
-        await worker.start()
-        webhook_service.start()
-        try:
-            yield
-        finally:
+        async with builtin_mcp_service:
+            await mcp_registry.start()
+            logger.info("✅ Milvus 连接成功")
+            logger.info("=" * 60)
+            service = memory.memory_service
+            worker = MemoryWorker(service.jobs, service.vectors, config)
+            await worker.start()
+            webhook_service.start()
             try:
-                await webhook_service.close()
+                yield
             finally:
                 try:
-                    await worker.close()
+                    await webhook_service.close()
                 finally:
-                    await mcp_registry.close()
+                    try:
+                        await worker.close()
+                    finally:
+                        await mcp_registry.close()
     finally:
         logger.info("🔌 正在关闭 Milvus 连接...")
         try:

@@ -112,12 +112,17 @@ emit({"type": "agent_settled", "aborted": False})
     runner = PiRpcRunner()
     cfg = PiHarnessConfig(model="deepseek-v4.1-flash", max_wall_seconds=10.0)
 
-    result = await runner.run(
+    stream = [event async for event in runner.stream_run(
         "diagnose",
         ws,
         cfg,
         command_override=[sys.executable, "-u", str(fake_pi)],
-    )
+    )]
+    rounds = [(event.type, event.data["turn_index"]) for event in stream
+              if event.type in {"turn_start", "turn_end"}]
+    assert rounds == [("turn_start", 1), ("turn_end", 1), ("turn_start", 2), ("turn_end", 2)]
+    assert stream[-1].type == "complete"
+    result = PiRunResult.model_validate(stream[-1].data)
 
     assert result.settled is True
     assert result.status == "completed"
@@ -129,6 +134,73 @@ emit({"type": "agent_settled", "aborted": False})
     assert result.tool_traces[0].blocked_code == "HIGH_RISK_BLOCKED"
     assert len(result.blocked_events) == 1
     assert result.blocked_events[0]["code"] == "HIGH_RISK_BLOCKED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "expected"), [
+    ("valid", "completed"),
+    ("invalid", "failed"),
+    ("aborted", "aborted"),
+])
+async def test_structured_terminal_submit_streams_before_execution(tmp_path, monkeypatch, outcome, expected):
+    from app.config import config
+
+    monkeypatch.setattr(config, "llm_api_key", "local-private-test-marker")
+    args = {
+        "summary": "故障已定位。",
+        "explanation": "日志中的值 local-private-test-marker",
+        "level": "insufficient_evidence" if outcome != "invalid" else "incorrect",
+        "fault_type": "", "root_service": "", "alert_id": "", "evidence_ids": [], "next_check": "",
+    }
+    encoded = json.dumps(args, ensure_ascii=False)
+    fragments = [encoded[:encoded.index("已定位")], encoded[encoded.index("已定位"):]]
+    assistant_events = [{"type": "toolcall_start", "toolName": "submit_diagnosis", "contentIndex": 0}]
+    assistant_events.extend({"type": "toolcall_delta", "contentIndex": 0, "delta": part} for part in fragments)
+    assistant_events.append({"type": "toolcall_end", "contentIndex": 0,
+                             "toolCall": {"name": "submit_diagnosis", "arguments": args}})
+    wire = [
+        {"type": "turn_start"},
+        *({"type": "message_update", "assistantMessageEvent": event} for event in assistant_events),
+        {"type": "tool_execution_start", "toolCallId": "submit", "toolName": "submit_diagnosis", "args": args},
+        {"type": "tool_execution_end", "toolCallId": "submit", "toolName": "submit_diagnosis",
+         "isError": False, "result": {"content": [{"type": "text", "text": "Diagnosis submitted."}]}},
+        {"type": "turn_end"},
+        {"type": "agent_settled", "aborted": outcome == "aborted"},
+    ]
+    fake = tmp_path / "rpc_terminal.py"
+    fake.write_text(
+        "import sys\nsys.stdin.buffer.readline()\n"
+        + f"sys.stdout.buffer.write({('\n'.join(json.dumps(row) for row in wire) + '\n').encode()!r})\n"
+        + "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    sandbox = SandboxManager(tmp_path / "sandboxes").create("alice", "terminal")
+    stream = [event async for event in PiRpcRunner().stream_run(
+        "diagnose", sandbox, PiHarnessConfig(),
+        command_override=[sys.executable, "-u", str(fake)],
+    )]
+
+    previews = [event.message for event in stream if event.type == "report_preview"]
+    assert previews == ["故障", "故障已定位。\n\n日志中的值 [redacted]"]
+    assert [event.type for event in stream].index("report_preview") < [event.type for event in stream].index("tool_start")
+    terminal = stream[-1]
+    result = PiRunResult.model_validate(terminal.data)
+    assert result.status == expected
+    assert result.usage.turns == 1
+    assert terminal.type == ("complete" if expected == "completed" else "error")
+    assert bool(result.final_text) == (expected == "completed")
+
+
+def test_pi_diagnosis_preview_hides_mixed_batches_and_only_shows_report_fields():
+    from app.agent.pi_harness.diagnosis_preview import DiagnosisPreview
+
+    preview = DiagnosisPreview()
+    assert preview.consume({"type": "toolcall_start", "toolName": "submit_diagnosis", "contentIndex": 1}) is None
+    assert preview.consume({"type": "toolcall_delta", "contentIndex": 1,
+                            "delta": '{"root_service":"not public","summary":"check'}) == "check"
+    assert preview.consume({"type": "toolcall_start", "toolName": "read", "contentIndex": 2}) == ""
+    assert preview.consume({"type": "toolcall_delta", "contentIndex": 1, "delta": ' evidence"}'}) is None
+    assert not preview.visible
 
 
 @pytest.mark.asyncio
@@ -248,6 +320,27 @@ def test_m2_build_command_flags_and_sandbox_mcp_session_helpers(tmp_path: Path):
     assert rendered["mcpServers"]["cls"]["command"] == sys.executable
     assert str(repo_root) in rendered["mcpServers"]["cls"]["args"][1]
     assert rendered["mcpServers"]["monitor"]["exposure"] == "direct"
+
+
+def test_shared_builtin_mcp_staging_preserves_namespaces_and_fixture_isolation(tmp_path):
+    workspace = SandboxManager(tmp_path / "sandboxes").create("alice", "staging")
+    runner = PiRpcRunner()
+    root = runner.repo_root
+    endpoint = {"type": "streamable-http", "url": "http://127.0.0.1:8003/mcp", "exposure": "direct"}
+    def stage(fixture=None):
+        return json.loads(workspace.stage_mcp_config(
+            root / ".pi" / "mcp.json", python_bin=sys.executable, repo_root=root,
+            builtin_http_servers={"cls": endpoint}, eval_fixture_dir=fixture,
+        ).read_text(encoding="utf-8"))["mcpServers"]
+
+    shared = stage()
+    assert shared["cls"]["url"] == endpoint["url"]
+    assert "command" not in shared["cls"] and "args" not in shared["cls"]
+    assert shared["monitor"]["args"][-1] == "--stdio"
+    fixture = tmp_path / "fixture"
+    evaluation = stage(fixture)
+    assert all(server["args"][-1] == "--stdio" for server in evaluation.values())
+    assert all(server["env"]["ONCALL_EVAL_FIXTURE_DIR"] == str(fixture.resolve()) for server in evaluation.values())
 
 
 def test_m2_mcp_server_fixtures_large_log_and_trace_lookup():

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 # 配置日志严格输出到 stderr，严禁污染 MCP stdio JSON-RPC 通道
 logging.basicConfig(
@@ -30,6 +31,7 @@ logging.getLogger("mcp").setLevel(logging.WARNING)
 logger = logging.getLogger("Monitor_MCP_Server")
 
 mcp = FastMCP("Monitor")
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
 
 
 def log_tool_call(func):
@@ -209,7 +211,7 @@ _ACTIVE_ALERTS_FIXTURE: List[Dict[str, Any]] = [
 ]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def list_active_alerts(service_name: Optional[str] = None) -> Dict[str, Any]:
     """查询当前系统中的活跃运维告警清单。
@@ -296,7 +298,7 @@ def _summarize_service_signals(metrics: Dict[str, Any], top_n: int = 2) -> str:
     return "; ".join(parts)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def query_all_services_metrics() -> Dict[str, Any]:
     """一次性查询集群内所有微服务的极简异常排行概览（<1.5KB，不会触发落盘截断）。"""
@@ -344,7 +346,7 @@ def query_all_services_metrics() -> Dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def query_cpu_metrics(
     service_name: str,
@@ -472,7 +474,7 @@ def query_cpu_metrics(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def query_memory_metrics(
     service_name: str,
@@ -610,7 +612,7 @@ def query_memory_metrics(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def query_disk_metrics(service_name: str) -> Dict[str, Any]:
     """查询节点或服务的磁盘挂载点使用率与磁盘 I/O 负载指标。"""
@@ -673,7 +675,7 @@ def query_disk_metrics(service_name: str) -> Dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def query_latency_metrics(service_name: str) -> Dict[str, Any]:
     """查询服务的接口延迟、socket 连接与错误率指标。"""
@@ -755,4 +757,7 @@ if __name__ == "__main__":
     if "--stdio" in sys.argv:
         mcp.run(transport="stdio", show_banner=False)
     else:
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=8004, path="/mcp")
+        logger.setLevel(logging.WARNING)
+        mcp.run(transport="streamable-http", host="127.0.0.1", port=8004, path="/mcp",
+                show_banner=False, log_level="warning", uvicorn_config={"access_log": False},
+                stateless_http=True, json_response=True)

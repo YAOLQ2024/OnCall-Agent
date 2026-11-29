@@ -941,6 +941,98 @@ body {
     transform: rotate(45deg);
 }
 
+.activity-pi-round > .activity-tool-group-summary {
+    width: 100%;
+}
+
+.pi-milestone {
+    margin: 9px 6px 2px;
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+
+.aiops-report-preview-label {
+    margin: 10px 0 4px;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.clipboard-copy-field {
+    position: fixed;
+    left: -10000px;
+    top: 0;
+}
+
+.message-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 8px 0 0 -4px;
+}
+
+.message-action {
+    display: grid;
+    place-items: center;
+    width: 31px;
+    height: 31px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.message-action:hover,
+.message-action:focus-visible,
+.message-action[aria-pressed="true"] {
+    color: var(--text-primary);
+    background: var(--surface-subtle, #f3f5f8);
+}
+
+.message-action[aria-pressed="true"] {
+    border-color: var(--border-default);
+}
+
+.message-action:disabled {
+    opacity: .65;
+    cursor: wait;
+}
+
+.message-action svg {
+    width: 17px;
+    height: 17px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.55;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.activity-round-number,
+.activity-round-count {
+    flex: none;
+    color: var(--text-muted);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.activity-round-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.activity-round-note {
+    margin: 4px 0 6px 15px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
 .activity-tool-list {
     margin: 2px 0 2px 12px;
     padding-inline-start: 8px;

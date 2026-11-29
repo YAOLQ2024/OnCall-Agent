@@ -81,6 +81,7 @@ class SandboxWorkspace:
         repo_root: Path,
         eval_fixture_dir: Path | None = None,
         remote_servers: dict[str, dict[str, Any]] | None = None,
+        builtin_http_servers: dict[str, dict[str, Any]] | None = None,
         require_live_data: bool = False,
     ) -> Path:
         """将项目 .pi/mcp.json 模板渲染并挂载到当前沙盒 .pi/mcp.json。"""
@@ -89,6 +90,10 @@ class SandboxWorkspace:
             {"PYTHON_BIN": python_bin, "REPO_ROOT": str(repo_root.resolve())},
         )
         servers = parsed.setdefault("mcpServers", {})
+        if eval_fixture_dir is None:
+            for name, endpoint in (builtin_http_servers or {}).items():
+                if name in {"cls", "monitor"} and isinstance(servers.get(name), dict):
+                    servers[name] = {"description": servers[name].get("description", ""), **endpoint}
         if remote_servers:
             servers.update({name: entry for name, entry in remote_servers.items() if name not in servers})
         if isinstance(parsed.get("mcpServers"), dict):
@@ -364,6 +369,11 @@ class SandboxManager:
         store = workspace.resolve_path(".pi/history")
         store.mkdir(parents=True, exist_ok=True)
         return store
+
+    def session_history_files(self, user_id: str, session_id: str) -> list[Path]:
+        store = self._session_root(user_id, session_id) / ".pi" / "history"
+        self._check_path(store)
+        return sorted(path for path in store.glob("*.jsonl") if not path.is_symlink() and path.is_file())
 
     def delete_session(self, user_id: str, session_id: str, owners: Sequence[tuple[str, str]]) -> None:
         root = self._session_root(user_id, session_id)

@@ -226,33 +226,33 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "submit_diagnosis",
     label: "Submit Diagnosis",
-    description: "Submit the final structured diagnostic conclusion for verification by the gateway.",
+    description: "Submit the final structured diagnostic conclusion alone, after evidence collection is complete.",
     parameters: Type.Object({
-      level: Type.Union([Type.Literal("confirmed"), Type.Literal("suspected"), Type.Literal("insufficient_evidence")]),
-      root_service: Type.String({ maxLength: 128 }),
-      fault_type: Type.String({ maxLength: 128 }),
-      alert_id: Type.String({ maxLength: 128 }),
-      evidence_ids: Type.Array(Type.String({ maxLength: 256 }), { maxItems: 12 }),
       summary: Type.Optional(
         Type.String({
           maxLength: 600,
           description: "1-2 plain Chinese sentences explaining what broke, root cause, and business impact for quick reading.",
         }),
       ),
+      explanation: Type.String({
+        maxLength: 3000,
+        description: "Concise Markdown bullets (metrics, logs/traces, blast radius/exclusions, and recovery criteria) with EV-x refs.",
+      }),
+      level: Type.Union([Type.Literal("confirmed"), Type.Literal("suspected"), Type.Literal("insufficient_evidence")]),
+      root_service: Type.String({ maxLength: 128 }),
+      fault_type: Type.String({ maxLength: 128 }),
+      alert_id: Type.String({ maxLength: 128 }),
+      evidence_ids: Type.Array(Type.String({ maxLength: 256 }), { maxItems: 12 }),
       remediation_steps: Type.Optional(
         Type.Array(Type.String({ maxLength: 300 }), {
           maxItems: 6,
           description: "Ordered approval-gated action items (mitigate first, fix root cause second).",
         }),
       ),
-      explanation: Type.String({
-        maxLength: 3000,
-        description: "Concise Markdown bullets (metrics, logs/traces, blast radius/exclusions, and recovery criteria) with EV-x refs.",
-      }),
       next_check: Type.String({ maxLength: 1000 }),
     }),
     async execute() {
-      return { content: [{ type: "text", text: "Diagnosis received. Finish with a brief summary." }], details: {} };
+      return { content: [{ type: "text", text: "Diagnosis submitted." }], details: {}, terminate: true };
     },
   });
 

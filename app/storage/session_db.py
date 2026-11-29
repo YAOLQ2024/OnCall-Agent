@@ -79,6 +79,8 @@ class SessionMeta(BaseModel):
 
 
 class ChatMessageRecord(BaseModel):
+    message_id: int
+    feedback: str | None = None
     role: str
     content: str
     timestamp: str
@@ -222,6 +224,14 @@ class SessionDatabaseManager:
                 CREATE TABLE IF NOT EXISTS message_execution_traces (
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     trace_json TEXT NOT NULL
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS message_feedback (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    rating TEXT NOT NULL CHECK (rating IN ('up', 'down')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
             """)
             cursor.execute("""
@@ -610,14 +620,37 @@ class SessionDatabaseManager:
                 after_insert(conn, message_id)
             return message_id
 
+    def set_message_feedback(self, session_id: str, user_id: str, message_id: int, rating: str | None) -> bool:
+        """Set or clear the current user's rating for a saved assistant reply."""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM messages WHERE id=? AND session_id=? AND user_id=? AND role='assistant'",
+                (message_id, session_id, user_id),
+            ).fetchone():
+                return False
+            if rating is None:
+                conn.execute("DELETE FROM message_feedback WHERE message_id=?", (message_id,))
+            else:
+                now = datetime.now(timezone.utc).isoformat()
+                conn.execute("""
+                    INSERT INTO message_feedback (message_id, rating, created_at, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET rating=excluded.rating, updated_at=excluded.updated_at
+                    WHERE rating != excluded.rating
+                """, (message_id, rating, now, now))
+            return True
+
     def get_messages(self, session_id: str, user_id: Optional[str] = None) -> List[ChatMessageRecord]:
         """获取指定会话的所有持久化消息列表。"""
         uid = user_id or self._current_user_id
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT m.role, m.content, m.timestamp, m.tool_calls_json, t.trace_json
-                FROM messages m LEFT JOIN message_execution_traces t ON t.message_id = m.id
+                SELECT m.id, m.role, m.content, m.timestamp, m.tool_calls_json, t.trace_json, f.rating
+                FROM messages m
+                LEFT JOIN message_execution_traces t ON t.message_id = m.id
+                LEFT JOIN message_feedback f ON f.message_id = m.id
                 WHERE m.session_id = ? AND m.user_id = ?
                 ORDER BY m.id ASC;
             """, (session_id, uid))
@@ -641,6 +674,8 @@ class SessionDatabaseManager:
                         pass
                 records.append(
                     ChatMessageRecord(
+                        message_id=r["id"],
+                        feedback=r["rating"],
                         role=r["role"],
                         content=r["content"],
                         timestamp=r["timestamp"],

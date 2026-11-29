@@ -244,7 +244,7 @@ LANGSMITH_TRACING=false
 # 启动本地 Milvus 向量库
 docker compose -f vector-database.yml up -d
 
-# 启动 FastAPI 主服务（内置 CLS / Monitor MCP 服务自动以 stdio 托管启动）
+# 启动 FastAPI 主服务（CLS / Monitor 通过常驻的本机 HTTP MCP 共享）
 python -m uvicorn app.main:app --host 0.0.0.0 --port 9900
 ```
 

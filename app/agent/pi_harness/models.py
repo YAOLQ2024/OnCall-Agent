@@ -75,6 +75,9 @@ class PiStreamEvent(BaseModel):
     type: Literal[
         "status",
         "text_delta",
+        "report_preview",
+        "turn_start",
+        "turn_end",
         "tool_start",
         "tool_end",
         "blocked",
@@ -84,6 +87,12 @@ class PiStreamEvent(BaseModel):
     ]
     message: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+def should_save_pi_progress(event: dict[str, Any]) -> bool:
+    return event.get("type") in {"plan", "step_complete"} or event.get("stage") in {
+        "harness_blocked", "assistant_progress", "pi_turn_start", "pi_turn_end",
+    }
 
 
 class PiRunResult(BaseModel):

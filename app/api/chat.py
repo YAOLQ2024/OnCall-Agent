@@ -16,6 +16,7 @@ from app.models.request import ChatRequest, ClearRequest, StreamingChatRequest
 from app.models.response import SessionInfoResponse, ApiResponse
 from app.services.rag_agent_service import rag_agent_service
 from app.agent.supervisor import supervisor_router, IntentType
+from app.agent.pi_harness.models import should_save_pi_progress
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
 from app.models.memory_runtime import MemoryRunContext, memory_data_messages, memory_policy
@@ -100,7 +101,7 @@ async def chat(request: ChatRequest, uid: CurrentUser):
                 if event.get("type") == "complete":
                     answer = event.get("response", answer)
                     verdict = event.get("verdict")
-                elif event.get("type") in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
+                elif should_save_pi_progress(event):
                     execution_trace.append({"type": "aiops_progress", "data": event})
         elif route_decision.intent == IntentType.GENERAL_CHAT:
             model = create_light_chat_model()
@@ -226,9 +227,11 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
                     if ev_type == "complete":
                         final_answer = event.get("response", "")
                         verdict = event.get("verdict")
+                    elif ev_type == "report_preview":
+                        yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
                     elif ev_type in {"plan", "tool_start", "step_complete", "status"}:
                         progress_event = {"type": "aiops_progress", "data": event}
-                        if ev_type in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
+                        if should_save_pi_progress(event):
                             execution_trace.append(progress_event)
                         yield {
                             "event": "message",

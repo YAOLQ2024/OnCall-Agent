@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
 import httpx
 from loguru import logger
 
+from app.agent.pi_harness.models import should_save_pi_progress
 from app.config import Settings, config
 from app.services.aiops_service import AIOpsService, aiops_service
 from app.storage.session_db import SessionDatabaseManager, session_db_manager
@@ -178,7 +179,7 @@ class WebhookService:
                         verified_level = level if isinstance(level, str) and level in _VERDICTS else "insufficient_evidence"
                         return report, verified_level, trace, None
                     break
-                if progress.get("type") in {"step_complete", "plan"} or progress.get("stage") in {"harness_blocked", "assistant_progress"}:
+                if should_save_pi_progress(progress):
                     trace.append({"type": "aiops_progress", "data": progress})
         raise RuntimeError("Diagnosis ended without a completed report")
 

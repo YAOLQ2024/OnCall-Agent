@@ -6,14 +6,15 @@ from app.api.session_guard import guard_session
 """
 
 import uuid
-from typing import Any, Dict, Optional
-from fastapi import APIRouter, HTTPException, Response
+from typing import Annotated, Any, Dict, Literal, Optional
+from fastapi import APIRouter, HTTPException, Path, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from loguru import logger
 
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
+from app.agent.pi_harness.history_trace import restore_legacy_pi_turns
 from app.utils.trace_preview import redact_history_trace
 from app.services.aiops_service import aiops_service
 
@@ -27,6 +28,10 @@ class CreateSessionRequest(BaseModel):
 
 class UpdateTitleRequest(BaseModel):
     title: str
+
+
+class MessageFeedbackRequest(BaseModel):
+    rating: Literal["up", "down"] | None
 
 
 @router.get("")
@@ -73,17 +78,34 @@ async def get_session_detail(
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
 
     messages = session_db_manager.get_messages(session_id, user_id=uid)
+    traces = await run_in_threadpool(
+        restore_legacy_pi_turns, [m.execution_trace for m in messages],
+        aiops_service.sandbox_manager, uid, session_id,
+    )
     return {
         "code": 200,
         "message": "success",
         "data": {
             "session": meta.model_dump(),
             "messages": [
-                {**m.model_dump(), "execution_trace": redact_history_trace(m.execution_trace)}
-                for m in messages
+                {**m.model_dump(), "execution_trace": redact_history_trace(trace)}
+                for m, trace in zip(messages, traces)
             ],
         }
     }
+
+
+@router.put("/{session_id}/messages/{message_id}/feedback")
+async def update_message_feedback(
+    session_id: str,
+    message_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    request: MessageFeedbackRequest,
+    uid: CurrentUser,
+):
+    saved = await run_in_threadpool(session_db_manager.set_message_feedback, session_id, uid, message_id, request.rating)
+    if not saved:
+        raise HTTPException(status_code=404, detail="回复不存在或无权访问")
+    return {"code": 200, "data": {"rating": request.rating}}
 
 
 @router.get("/{session_id}/message-references")

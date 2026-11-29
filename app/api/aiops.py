@@ -10,6 +10,7 @@ from loguru import logger
 
 from app.core.llm_factory import model_error_message
 from app.models.aiops import AIOpsRequest
+from app.agent.pi_harness.models import should_save_pi_progress
 from app.services.aiops_service import aiops_service
 from app.api.auth import CurrentUser
 from app.services.memory_service import memory_service
@@ -152,7 +153,7 @@ async def diagnose_stream(request: AIOpsRequest, uid: CurrentUser):
                         session_db_manager, uid, session_id, user_message_id, symptoms, report, snapshot, diagnostic=True,
                         execution_trace=execution_trace,
                     )}
-                elif event.get("type") in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
+                elif should_save_pi_progress(event):
                     execution_trace.append({"type": "aiops_progress", "data": event})
                 # 发送事件
                 yield {

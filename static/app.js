@@ -1,4 +1,34 @@
 // OnCall Aegnt 前端应用
+const PI_TURN_STAGES = new Set(['pi_turn_start', 'pi_turn_end']);
+const PI_TOOL_LABELS = new Map([
+    ['read', '读取文件'],
+    ['bash', '执行只读命令'],
+    ['mcp__monitor__list_active_alerts', '查看告警'],
+    ['mcp__monitor__query_all_services_metrics', '查看监控总览'],
+    ['mcp__monitor__query_latency_metrics', '核对延迟和错误率'],
+    ['mcp__monitor__query_cpu_metrics', '核对 CPU 指标'],
+    ['mcp__monitor__query_memory_metrics', '核对内存指标'],
+    ['mcp__monitor__query_disk_metrics', '核对磁盘指标'],
+    ['mcp__cls__search_topic_by_service_name', '定位日志主题'],
+    ['mcp__cls__get_current_timestamp', '获取时间'],
+    ['mcp__cls__search_log', '检索日志'],
+    ['mcp__cls__search_by_trace_id', '核对调用链'],
+    ['submit_diagnosis', '提交排障结论'],
+]);
+const PI_MILESTONES = new Map([
+    ['mcp__monitor__list_active_alerts', ['alert', '已读取活跃告警']],
+    ['mcp__monitor__query_latency_metrics', ['metric', '已取得延迟或错误率数据']],
+    ['mcp__monitor__query_cpu_metrics', ['metric', '已取得 CPU 指标']],
+    ['mcp__monitor__query_memory_metrics', ['metric', '已取得内存指标']],
+    ['mcp__monitor__query_disk_metrics', ['metric', '已取得磁盘指标']],
+    ['mcp__cls__search_log', ['log', '已取得本轮日志查询结果']],
+    ['mcp__cls__search_by_trace_id', ['trace', '已取得本轮调用链查询结果']],
+]);
+const MESSAGE_ACTION_PATHS = {
+    copy: 'M8 8h11v12H8z M5 16H4V4h11v1',
+    up: 'M8 10l4-7a2 2 0 0 1 2 2v4h4a2 2 0 0 1 2 2l-1.4 6a2 2 0 0 1-2 2H8 M4 10h4v9H4z',
+    down: 'M8 14l4 7a2 2 0 0 0 2-2v-4h4a2 2 0 0 0 2-2l-1.4-6a2 2 0 0 0-2-2H8 M4 5h4v9H4z',
+};
 const EXECUTION_EVENT_TYPES = new Set(['route', 'aiops_progress', 'tool_call', 'search_results', 'compaction', 'debug']);
 
 class OnCallAegntApp {
@@ -1124,7 +1154,10 @@ class OnCallAegntApp {
                 const type = msg.role === 'user' ? 'user' : 'assistant';
                 this.currentChatHistory.push({type, content: msg.content, timestamp: msg.timestamp});
                 const message = this.addMessage(type, msg.content, false, false);
-                if (type === 'assistant') this.renderExecutionTrace(message, msg.execution_trace);
+                if (type === 'assistant') {
+                    this.renderExecutionTrace(message, msg.execution_trace);
+                    this.renderMessageActions(message, msg.content, historyId, msg.message_id, msg.feedback);
+                }
             }
             this.checkAndSetCentered();
             this.renderChatHistory();
@@ -1363,6 +1396,7 @@ class OnCallAegntApp {
                     const { done, value } = await reader.read();
 
                     if (done) {
+                        this.renderReportPreview(assistantMessageElement, '');
                         // 流结束，自动折叠思考面板并最终渲染
                         if (thoughtContainer) {
                             this.completeThoughtAccordion(thoughtContainer, thoughtStepCount, streamStartTime);
@@ -1412,6 +1446,9 @@ class OnCallAegntApp {
                                     else if (sseMessage.type === 'memory_recall') {
                                         this.renderMemoryBadge(assistantMessageElement, sseMessage.data);
                                     }
+                                    else if (sseMessage.type === 'report_preview') {
+                                        this.updatePiReportPreview(assistantMessageElement, thoughtContainer, sseMessage.text);
+                                    }
                                     // 4. 正文流式渲染
                                     else if (sseMessage.type === 'content') {
                                         const content = sseMessage.data || '';
@@ -1433,12 +1470,15 @@ class OnCallAegntApp {
                                         if (thoughtContainer) {
                                             this.completeThoughtAccordion(thoughtContainer, thoughtStepCount, streamStartTime);
                                         }
+                                        this.renderReportPreview(assistantMessageElement, '');
                                         this.handleStreamComplete(assistantMessageElement, fullResponse);
                                         this.renderAIOpsVerdict(assistantMessageElement, sseMessage.data?.diagnosis?.verdict);
+                                        this.renderMessageActions(assistantMessageElement, fullResponse, this.sessionId, sseMessage.data?.message_id);
                                         return;
                                     }
                                     // 6. 异常事件
                                     else if (sseMessage.type === 'error') {
+                                        this.renderReportPreview(assistantMessageElement, '');
                                         if (thoughtContainer) {
                                             this.addThoughtStep(thoughtContainer, 'badge-tool', '❌ 异常中断', this.escapeHtml(sseMessage.data || '未知错误'));
                                             this.updateThoughtSummary(thoughtContainer, '执行异常中断', true);
@@ -1564,6 +1604,39 @@ class OnCallAegntApp {
         wrapper.prepend(row);
     }
 
+    getPiActivityRound(container, turnIndex) {
+        if (!Number.isInteger(turnIndex) || turnIndex < 1) return null;
+        const steps = container?.querySelector('.agent-thought-steps');
+        if (!steps) return null;
+        const rounds = container.piActivityRounds ??= new Map();
+        if (rounds.has(turnIndex)) return rounds.get(turnIndex);
+
+        const details = document.createElement('details');
+        details.className = 'activity-tool-group activity-pi-round';
+        const summary = document.createElement('summary');
+        summary.className = 'activity-tool-group-summary';
+        const number = document.createElement('span');
+        number.className = 'activity-round-number';
+        number.textContent = `第${turnIndex}轮`;
+        const title = document.createElement('span');
+        title.className = 'activity-round-title';
+        title.textContent = '正在整理下一步…';
+        const count = document.createElement('span');
+        count.className = 'activity-round-count';
+        const note = document.createElement('p');
+        note.className = 'activity-round-note';
+        note.hidden = true;
+        const list = document.createElement('div');
+        list.className = 'activity-tool-list';
+        summary.append(number, title, count);
+        details.append(summary, note, list);
+        steps.appendChild(details);
+
+        const round = {details, title, count, note, list, labels: new Set()};
+        rounds.set(turnIndex, round);
+        return round;
+    }
+
     renderToolActivity(container, event) {
         const steps = container?.querySelector('.agent-thought-steps');
         if (!steps) return 0;
@@ -1578,15 +1651,17 @@ class OnCallAegntApp {
             return element;
         };
         if (isNew) {
+            const round = this.getPiActivityRound(container, event.turn_index);
             let group = steps.lastElementChild;
-            if (!group?.classList.contains('activity-tool-group')) {
+            if (!round && (!group?.classList.contains('activity-tool-group')
+                || group.classList.contains('activity-pi-round'))) {
                 group = node('details', 'activity-tool-group');
                 const summary = node('summary', 'activity-tool-group-summary');
                 summary.append(node('span', 'activity-terminal-icon', '›_'), node('span', 'activity-tool-count'));
                 group.append(summary, node('div', 'activity-tool-list'));
                 steps.appendChild(group);
             }
-            const list = group.querySelector('.activity-tool-list');
+            const list = round?.list ?? group.querySelector('.activity-tool-list');
             const details = node('details', 'activity-tool');
             const summary = node('summary', 'activity-tool-summary');
             const title = node('code', 'activity-tool-title');
@@ -1595,7 +1670,15 @@ class OnCallAegntApp {
             summary.append(title, status);
             details.append(summary, body);
             list.appendChild(details);
-            group.querySelector('.activity-tool-count').textContent = '工具调用 · ' + list.childElementCount + ' 次';
+            if (round) {
+                const name = event.current_step || event.tool;
+                round.labels.add(PI_TOOL_LABELS.get(name) || name || '工具调用');
+                round.title.textContent = Array.from(round.labels).slice(0, 3).join('、');
+                if (round.labels.size > 3) round.title.textContent += '…';
+                round.count.textContent = `${list.childElementCount} 次工具`;
+            } else {
+                group.querySelector('.activity-tool-count').textContent = `工具调用 · ${list.childElementCount} 次`;
+            }
             activity = {details, title, status, body, data: Object.create(null)};
             if (id) calls.set(id, activity);
         }
@@ -1735,7 +1818,33 @@ class OnCallAegntApp {
         return 1;
     }
 
+    renderPiMilestone(container, event) {
+        const milestone = PI_MILESTONES.get(event.current_step);
+        if (!milestone || event.is_error || !event.evidence_id) return;
+        const round = container?.piActivityRounds?.get(event.turn_index);
+        if (!round) return;
+        const seen = container.piMilestones ??= new Set();
+        const [key, label] = milestone;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const paragraph = document.createElement('p');
+        paragraph.className = 'pi-milestone';
+        paragraph.textContent = `${label}（证据 ${event.evidence_id}）。`;
+        round.details.before(paragraph);
+    }
+
     renderAIOpsProgress(container, event) {
+        if (event.type === 'status' && PI_TURN_STAGES.has(event.stage)) {
+            const round = this.getPiActivityRound(container, event.turn_index);
+            if (round && event.stage === 'pi_turn_end' && !round.list.childElementCount) {
+                round.title.textContent = '整理回复';
+                if (round.note.hidden) {
+                    round.note.textContent = '本轮未调用工具';
+                    round.note.hidden = false;
+                }
+            }
+            return 0;
+        }
         if (event.type === 'plan' && Array.isArray(event.plan)) {
             const items = event.plan.map(step => `<li>${this.escapeHtml(step)}</li>`).join('');
             const title = `查看执行计划（${event.plan.length} 项）`;
@@ -1748,9 +1857,17 @@ class OnCallAegntApp {
             event.tool_call_id || event.args_preview || event.result_preview
         ))) {
             this.updateThoughtSummary(container, event.type === 'tool_start' ? '正在调用工具…' : '正在核对取证结果…');
-            return this.renderToolActivity(container, event);
+            const count = this.renderToolActivity(container, event);
+            if (event.type === 'step_complete') this.renderPiMilestone(container, event);
+            return count;
         }
         if (event.type === 'status' && event.stage === 'assistant_progress') {
+            const round = this.getPiActivityRound(container, event.turn_index);
+            if (round && event.message) {
+                round.note.textContent = event.message;
+                round.note.hidden = false;
+                return 0;
+            }
             this.addThoughtStep(container, 'badge-step', '排障进展', this.escapeHtml(event.message || '继续核对证据'));
             return 1;
         }
@@ -1770,6 +1887,7 @@ class OnCallAegntApp {
             if (event.blocked?.tool_call_id) {
                 return this.renderToolActivity(container, {
                     tool_call_id: event.blocked.tool_call_id, current_step: event.blocked.tool_name,
+                    turn_index: event.turn_index,
                     blocked_code: event.blocked.code, reason,
                 });
             }
@@ -1830,9 +1948,18 @@ class OnCallAegntApp {
     completeThoughtAccordion(container, totalSteps, startTime) {
         if (!container) return;
         const duration = startTime ? ` · 耗时 ${((Date.now() - startTime) / 1000).toFixed(1)}s` : '';
-        const title = `执行过程（${totalSteps} 项${duration}）`;
+        const rounds = container.piActivityRounds?.size;
+        const toolCount = container.activityCalls?.size ?? 0;
+        const title = rounds ? `执行过程（${rounds} 轮 · ${toolCount} 次工具${duration}）`
+            : `执行过程（${totalSteps} 项${duration}）`;
         this.updateThoughtSummary(container, title, true);
-        if (!container.querySelector('.activity-tool[open], .activity-tool-group[open]')) container.removeAttribute('open');
+        this.collapseActivityUnlessInspecting(container);
+    }
+
+    collapseActivityUnlessInspecting(container) {
+        if (!container || container.querySelector?.('.activity-tool[open], .activity-tool-group[open]')) return false;
+        container.removeAttribute?.('open');
+        return true;
     }
 
     // 添加消息到聊天界面
@@ -1964,6 +2091,135 @@ class OnCallAegntApp {
         if (this.chatViewport) {
             this.chatViewport.scrollTop = this.chatViewport.scrollHeight;
         }
+    }
+
+    updatePiReportPreview(message, timeline, text) {
+        const started = this.renderReportPreview(message, text);
+        if (started && timeline?.open) {
+            timeline.collapsedForPreview = this.collapseActivityUnlessInspecting(timeline);
+        } else if (!text && timeline?.collapsedForPreview) {
+            timeline.open = true;
+            timeline.collapsedForPreview = false;
+        }
+    }
+
+    renderReportPreview(message, text) {
+        const wrapper = message?.querySelector?.('.message-content-wrapper');
+        const body = wrapper?.querySelector?.('.message-content');
+        if (!body) return;
+        let label = wrapper.querySelector('.aiops-report-preview-label');
+        const started = !label && Boolean(text);
+        if (!text) {
+            if (label) {
+                label.remove();
+                body.textContent = '';
+            }
+            return;
+        }
+        if (!label) {
+            label = document.createElement('div');
+            label.className = 'aiops-report-preview-label';
+            label.textContent = '结论生成中 · 待最终核验';
+            wrapper.insertBefore(label, body);
+        }
+        body.innerHTML = this.renderMarkdown(text);
+        this.scrollToBottom();
+        return started;
+    }
+
+    async copyReply(content) {
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(content);
+                return;
+            } catch {
+                // The clipboard API can be denied on some local or LAN origins.
+            }
+        }
+        const field = document.createElement('textarea');
+        field.value = content;
+        field.className = 'clipboard-copy-field';
+        field.readOnly = true;
+        const previousFocus = document.activeElement;
+        document.body.appendChild(field);
+        try {
+            field.select();
+            if (!document.execCommand('copy')) throw new Error('Clipboard is unavailable');
+        } finally {
+            field.remove();
+            previousFocus?.focus();
+        }
+    }
+
+    renderMessageActions(message, content, sessionId, messageId, feedback = null) {
+        const wrapper = message?.querySelector?.('.message-content-wrapper');
+        if (!wrapper?.append || !content || wrapper.querySelector('.message-actions')) return;
+        const actions = document.createElement('div');
+        actions.className = 'message-actions';
+        const button = (kind, label) => {
+            const element = document.createElement('button');
+            element.type = 'button';
+            element.className = 'message-action';
+            element.title = label;
+            element.setAttribute('aria-label', label);
+            const ns = 'http://www.w3.org/2000/svg';
+            const icon = document.createElementNS(ns, 'svg');
+            icon.setAttribute('viewBox', '0 0 24 24');
+            icon.setAttribute('aria-hidden', 'true');
+            const path = document.createElementNS(ns, 'path');
+            path.setAttribute('d', MESSAGE_ACTION_PATHS[kind]);
+            icon.appendChild(path);
+            element.appendChild(icon);
+            actions.appendChild(element);
+            return element;
+        };
+        const copy = button('copy', '复制回复');
+        copy.addEventListener('click', async () => {
+            try {
+                await this.copyReply(content);
+                this.showNotification('已复制回复', 'success');
+            } catch {
+                this.showNotification('复制失败，请选中正文复制', 'error');
+            }
+        });
+
+        if (Number.isSafeInteger(messageId) && messageId > 0 && sessionId) {
+            const up = button('up', '赞');
+            const down = button('down', '踩');
+            let saving = false;
+            const repaint = () => {
+                up.setAttribute('aria-pressed', String(feedback === 'up'));
+                down.setAttribute('aria-pressed', String(feedback === 'down'));
+                up.disabled = down.disabled = saving;
+            };
+            const save = async rating => {
+                if (saving) return;
+                const authVersion = this.authVersion;
+                saving = true;
+                repaint();
+                try {
+                    const response = await this.authFetch(
+                        `/api/sessions/${encodeURIComponent(sessionId)}/messages/${messageId}/feedback`, {
+                            method: 'PUT',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({rating: feedback === rating ? null : rating}),
+                        },
+                    );
+                    if (!response.ok) throw new Error('反馈保存失败');
+                    const payload = await response.json();
+                    if (authVersion === this.authVersion) feedback = payload.data.rating;
+                } catch {
+                    if (authVersion === this.authVersion) this.showNotification('反馈保存失败，请重试', 'error');
+                } finally {
+                    saving = false;
+                    repaint();
+                }
+            };
+            up.addEventListener('click', () => save('up'));
+            down.addEventListener('click', () => save('down'));
+            repaint();
+        }
+        wrapper.append(actions);
     }
 
     // 处理流式传输完成
@@ -2424,11 +2680,13 @@ class OnCallAegntApp {
         let steps = 0;
         const started = Date.now();
 
-        const finish = (text, verdict, failed = false) => {
+        const finish = (text, verdict, failed = false, messageId = null) => {
+            this.renderReportPreview(loadingMessageElement, '');
             if (failed) this.updateThoughtSummary(timeline, '排障运行中断', true);
             else this.completeThoughtAccordion(timeline, steps, started);
             const message = this.updateAIOpsMessage(loadingMessageElement, text, [], !failed);
             this.renderAIOpsVerdict(message || loadingMessageElement, verdict);
+            this.renderMessageActions(message || loadingMessageElement, text, this.sessionId, messageId);
         };
         const displayProgress = event => {
             timeline ??= this.createThoughtContainer(loadingMessageElement);
@@ -2436,9 +2694,11 @@ class OnCallAegntApp {
         };
         const handle = event => {
             if (!event || typeof event.type !== 'string') return false;
-            if (event.type === 'tool_start' || event.type === 'step_complete' || (event.type === 'status' && ['harness_blocked', 'assistant_progress'].includes(event.stage))
+            if (event.type === 'tool_start' || event.type === 'step_complete' || (event.type === 'status' && (PI_TURN_STAGES.has(event.stage) || ['harness_blocked', 'assistant_progress'].includes(event.stage)))
                 || (event.type === 'plan' && Array.isArray(event.plan))) {
                 displayProgress(event);
+            } else if (event.type === 'report_preview') {
+                this.updatePiReportPreview(loadingMessageElement, timeline, event.text);
             } else if (event.type === 'memory_recall') {
                 this.renderMemoryBadge(loadingMessageElement, event.data);
             } else if (event.type === 'error') {
@@ -2450,7 +2710,8 @@ class OnCallAegntApp {
             } else if (event.type === 'complete' || event.type === 'done') {
                 this.notifyMemoryJob(event.memory_job_id || event.data?.memory_job_id);
                 finish(event.diagnosis?.report || event.response || event.data?.answer || report,
-                    event.diagnosis?.verdict ?? event.data?.diagnosis?.verdict ?? event.verdict);
+                    event.diagnosis?.verdict ?? event.data?.diagnosis?.verdict ?? event.verdict, false,
+                    event.message_id ?? event.data?.message_id);
                 return true;
             } else {
                 if (event.type === 'report') report = event.report || report;

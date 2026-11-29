@@ -41,7 +41,7 @@ SRE_SYSTEM_PROMPT = (
     "   - Turn 3: run 1-2 targeted mcp__cls__search_log() calls inside the explicit alert start/end window. If top 1-2 only show downstream symptoms or evidence conflicts, follow the implicated dependency along logs/traces outside the initial ranking.\n"
     "   - Do NOT repeat identical/broad search_log calls or exhaustively inspect healthy low-score services.\n"
     "2. Your current working directory is already the sandbox root. When a tool output returns [ARTIFACT_OFFLOADED], inspect the saved artifacts/*.log directly via read(path=\"artifacts/...\", offset=..., limit=...) or read-only bash grep/head/tail/awk/sed (never use python3/node).\n"
-    "3. Submit the final conclusion via submit_diagnosis using ONLY exact IDs copied verbatim from `[Evidence ID: ...]` lines returned by monitor/cls tools (never fabricate IDs or include bash/read IDs):\n"
+    "3. Call submit_diagnosis alone as the final action. Use ONLY exact IDs copied verbatim from `[Evidence ID: ...]` lines returned by monitor/cls tools (never fabricate IDs or include bash/read IDs):\n"
     "   - Use `confirmed` ONLY when BOTH an anomalous metric AND a WARN/ERROR/FATAL log (or error trace) identify the same culprit inside the alert window and explain its impact.\n"
     "   - Use `suspected` when an anomalous metric identifies the culprit inside the alert window but logs show only INFO/no errors (or corroboration is incomplete), and clearly state the next verification check.\n"
     "   - Use `insufficient_evidence` when active alerts are empty, evidence is missing/contradictory, or the budget runs out.\n"
@@ -85,6 +85,7 @@ class AIOpsService:
     def pi_mcp_status(self) -> dict:
         template_path = REPO_ROOT / ".pi" / "mcp.json"
         builtins = json.loads(template_path.read_text(encoding="utf-8")).get("mcpServers", {}) if template_path.is_file() else {}
+        builtins.update(config.pi_builtin_http_servers())
         remote = config.pi_remote_mcp_servers()
         snapshot = self._pi_mcp_inventory
         tools = snapshot[1] if snapshot is not None and snapshot[0] == remote else None
@@ -140,6 +141,7 @@ class AIOpsService:
                 })
             prompt = build_pi_prompt_with_memory(user_input, memory_context, user_id, session_id)
             step_index = 0
+            turn_fields: dict[str, int] = {}
             public_progress = ""
             result: PiRunResult | None = None
             terminal_message = ""
@@ -155,15 +157,24 @@ class AIOpsService:
                             "message": ev.message,
                             "data": ev.data,
                         }
+                    elif ev.type in {"turn_start", "turn_end"}:
+                        turn_fields = {"turn_index": ev.data["turn_index"]}
+                        yield {"type": "status", "stage": f"pi_{ev.type}", **turn_fields}
+                        if ev.type == "turn_end":
+                            turn_fields = {}
+                            public_progress = ""
+                    elif ev.type == "report_preview":
+                        yield {"type": "report_preview", "text": ev.message}
                     elif ev.type == "text_delta":
                         public_progress = (public_progress + ev.message)[:2400]
                     elif ev.type == "tool_start":
                         note = trace_preview(public_progress, 420)
                         public_progress = ""
                         if note:
-                            yield {"type": "status", "stage": "assistant_progress", "message": note}
+                            yield {"type": "status", "stage": "assistant_progress", "message": note, **turn_fields}
                         yield {
                             "type": "tool_start",
+                            **turn_fields,
                             "current_step": ev.data.get("tool_name"),
                             "tool_call_id": ev.data.get("tool_call_id"),
                             **_tool_preview(ev.data.get("args")),
@@ -173,6 +184,7 @@ class AIOpsService:
                         tool_name = str(ev.data.get("tool_name", "unknown"))
                         yield {
                             "type": "step_complete",
+                            **turn_fields,
                             "stage": "step_executed",
                             "message": f"步骤执行完成 ({step_index}): {tool_name}",
                             "current_step": tool_name,
@@ -190,6 +202,7 @@ class AIOpsService:
                         yield {
                             "type": "status",
                             "stage": "harness_blocked",
+                            **turn_fields,
                             "message": trace_preview(ev.message, 420),
                             "blocked": {**ev.data, "reason": trace_preview(ev.data.get("reason"), 420)},
                         }

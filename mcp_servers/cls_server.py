@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 # 配置日志严格输出到 stderr，严禁污染 MCP stdio JSON-RPC 通道
 logging.basicConfig(
@@ -27,6 +28,7 @@ logging.getLogger("mcp").setLevel(logging.WARNING)
 logger = logging.getLogger("CLS_MCP_Server")
 
 mcp = FastMCP("CLS")
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
 
 
 def log_tool_call(func):
@@ -330,7 +332,7 @@ def _matches_query(entry: Dict[str, Any], query: Optional[str]) -> bool:
     return ql in level or ql in msg or ql in container
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def get_current_timestamp() -> int:
     """获取当前时间戳（以毫秒为单位），用于计算 search_log 的 start_time/end_time。"""
@@ -340,7 +342,7 @@ def get_current_timestamp() -> int:
     return int(datetime.now().timestamp() * 1000)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def get_region_code_by_name(region_name: str) -> Dict[str, Any]:
     """根据地区名称搜索对应的地区参数（北京、上海、广州）。"""
@@ -360,7 +362,7 @@ def get_region_code_by_name(region_name: str) -> Dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def get_topic_info_by_name(topic_name: str, region_code: Optional[str] = None) -> Dict[str, Any]:
     """根据主题名称搜索相关的主题信息。"""
@@ -382,7 +384,7 @@ def get_topic_info_by_name(topic_name: str, region_code: Optional[str] = None) -
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def search_topic_by_service_name(
     service_name: str,
@@ -428,7 +430,7 @@ def search_topic_by_service_name(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def search_log(
     topic_id: str,
@@ -527,7 +529,7 @@ def search_log(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @log_tool_call
 def search_by_trace_id(trace_id: str) -> Dict[str, Any]:
     """根据分布式链路 trace_id 查询跨服务调用耗时与异常根因细节。"""
@@ -565,4 +567,7 @@ if __name__ == "__main__":
     if "--stdio" in sys.argv:
         mcp.run(transport="stdio", show_banner=False)
     else:
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=8003, path="/mcp")
+        logger.setLevel(logging.WARNING)
+        mcp.run(transport="streamable-http", host="127.0.0.1", port=8003, path="/mcp",
+                show_banner=False, log_level="warning", uvicorn_config={"access_log": False},
+                stateless_http=True, json_response=True)

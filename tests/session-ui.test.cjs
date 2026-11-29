@@ -455,3 +455,155 @@ test('loadWebhookEvents handles empty list and drops stale response after identi
     assert.equal(app.webhookEventsList.children.length, 0);
     assert.equal(app.webhookEventsStatus.textContent, '尚未加载记录');
 });
+
+
+function activityNode(tag) {
+    const node = domTreeNode(tag);
+    node.dataset = {};
+    node.append = (...children) => node.children.push(...children);
+    node.classList = {contains: name => node.className.split(' ').includes(name)};
+    Object.defineProperties(node, {
+        lastElementChild: {get: () => node.children.at(-1)},
+        childElementCount: {get: () => node.children.length},
+    });
+    node.querySelector = selector => {
+        if (selector.includes('[open]')) return null;
+        return node.children.find(child => child.classList.contains(selector.slice(1)))
+            || node.children.map(child => child.querySelector(selector)).find(Boolean);
+    };
+    node.removeAttribute = () => {};
+    return node;
+}
+
+test('Pi round headers group real tool calls and history replays nested, escaped previews', () => {
+    const {app, context} = appFixture();
+    context.document.createElement = activityNode;
+    const accordion = activityNode('details');
+    const steps = activityNode('div');
+    steps.className = 'agent-thought-steps';
+    accordion.append(steps);
+    let heading;
+    app.updateThoughtSummary = (_container, title, isDone) => {
+        if (isDone) heading = title;
+    };
+    app.createThoughtContainer = () => accordion;
+    const events = [
+        {type: 'status', stage: 'pi_turn_start', turn_index: 1},
+        {type: 'status', stage: 'assistant_progress', turn_index: 1, message: '<img src=x onerror=alert(1)>'},
+        {type: 'tool_start', turn_index: 1, tool_call_id: 'a', current_step: 'mcp__monitor__list_active_alerts'},
+        {type: 'step_complete', turn_index: 1, tool_call_id: 'a', current_step: 'mcp__monitor__list_active_alerts',
+            args_preview: '{"service":"<svg onload=alert(1)>"}', result_preview: 'HTTP 503'},
+        {type: 'status', stage: 'pi_turn_end', turn_index: 1},
+        {type: 'status', stage: 'pi_turn_start', turn_index: 2},
+        {type: 'step_complete', turn_index: 2, tool_call_id: 'b', current_step: 'mcp__cls__search_log',
+            result_preview: '<script>alert(1)</script>', offloaded_artifact: 'artifacts/log'},
+        {type: 'status', stage: 'pi_turn_end', turn_index: 2},
+        {type: 'status', stage: 'pi_turn_start', turn_index: 3},
+        {type: 'status', stage: 'pi_turn_end', turn_index: 3},
+    ].map(data => ({type: 'aiops_progress', data}));
+
+    app.renderExecutionTrace({}, events);
+    assert.equal(heading, '执行过程（3 轮 · 2 次工具）');
+    assert.equal(steps.children.length, 3);
+    assert.ok(steps.children.every(node => node.tagName === 'DETAILS'));
+    const [first, second, final] = steps.children;
+    assert.match(collectText(first.children[0]), /第1轮.*查看告警.*1 次工具/);
+    assert.match(collectText(second.children[0]), /第2轮.*检索日志.*1 次工具/);
+    assert.equal(first.children[1].textContent, '<img src=x onerror=alert(1)>');
+    const firstList = first.querySelector('.activity-tool-list');
+    assert.equal(firstList.childElementCount, 1);
+    assert.equal(firstList.children[0].tagName, 'DETAILS');
+    assert.match(collectText(firstList), /调用参数.*<svg onload=alert\(1\)>.*返回预览.*HTTP 503/);
+    assert.match(collectText(second), /artifacts\/log.*<script>alert\(1\)<\/script>/);
+    assert.match(collectText(final), /第3轮.*整理回复.*本轮未调用工具/);
+    assert.equal(hasInnerHtml(steps), false);
+});
+
+
+test('Pi report preview renders before done and the copy action uses the verified answer', async () => {
+    const {app, context} = appFixture();
+    const makeElement = tag => {
+        const node = activityNode(tag);
+        const attributes = new Map();
+        node.setAttribute = (key, value) => attributes.set(key, value);
+        node.getAttribute = key => attributes.get(key);
+        node.listeners = {};
+        node.addEventListener = (name, listener) => {node.listeners[name] = listener;};
+        return node;
+    };
+    context.document.createElement = makeElement;
+    context.document.createElementNS = (_ns, tag) => makeElement(tag);
+    const message = makeElement('article');
+    const wrapper = makeElement('div');
+    wrapper.className = 'message-content-wrapper';
+    const body = makeElement('div');
+    body.className = 'message-content';
+    wrapper.append(body);
+    message.append(wrapper);
+    wrapper.insertBefore = node => {
+        wrapper.children.unshift(node);
+        node.remove = () => wrapper.children.splice(wrapper.children.indexOf(node), 1);
+    };
+    app.addMessage = () => message;
+    app.renderMarkdown = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    app.handleStreamComplete = (_message, text) => {body.innerHTML = app.renderMarkdown(text);};
+    app.renderAIOpsVerdict = () => {};
+
+    let controller;
+    const stream = new ReadableStream({start(value) {controller = value;}});
+    const copied = [];
+    app.copyReply = async content => {copied.push(content);};
+    let sawPreview;
+    app.scrollToBottom = () => sawPreview();
+    const displayed = new Promise(resolve => {sawPreview = resolve;});
+    const writes = [];
+    context.fetch = async (url, options) => {
+        if (url === '/api/chat_stream') return new Response(stream, {headers: {'Content-Type': 'text/event-stream'}});
+        const payload = JSON.parse(options.body);
+        writes.push([url, payload]);
+        return Response.json({data: payload});
+    };
+    const encoder = new TextEncoder();
+    const send = event => controller.enqueue(encoder.encode('data: ' + JSON.stringify(event) + '\n\n'));
+    const running = app.sendStreamMessage('aiops diagnose');
+    send({type: 'report_preview', text: '故障摘要 <img src=x onerror=alert(1)>'});
+    await displayed;
+    assert.equal(wrapper.querySelector('.aiops-report-preview-label').textContent, '结论生成中 · 待最终核验');
+    assert.match(body.innerHTML, /&lt;img/);
+    assert.equal(wrapper.querySelector('.message-actions'), undefined);
+    send({type: 'done', data: {answer: '已核验报告', message_id: 88}});
+    controller.close();
+    await running;
+
+    assert.equal(body.innerHTML, '已核验报告');
+    assert.equal(wrapper.querySelector('.aiops-report-preview-label'), undefined);
+    const [copy, up, down] = wrapper.querySelector('.message-actions').children;
+    await copy.listeners.click();
+    assert.deepEqual(copied, ['已核验报告']);
+    await down.listeners.click();
+    assert.equal(down.getAttribute('aria-pressed'), 'true');
+    await up.listeners.click();
+    assert.equal(down.getAttribute('aria-pressed'), 'false');
+    assert.equal(up.getAttribute('aria-pressed'), 'true');
+    await up.listeners.click();
+    assert.equal(up.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(writes, ['down', 'up', null].map(rating =>
+        ['/api/sessions/original/messages/88/feedback', {rating}]));
+});
+
+test('Pi activity collapses for the provisional answer and reopens if tools resume', () => {
+    const {app} = appFixture();
+    const timeline = {
+        open: true, inspecting: false,
+        querySelector() {return this.inspecting ? {} : null;},
+        removeAttribute(name) {if (name === 'open') this.open = false;},
+    };
+    app.renderReportPreview = (_message, text) => Boolean(text);
+    app.updatePiReportPreview({}, timeline, 'first draft');
+    assert.equal(timeline.open, false);
+    app.updatePiReportPreview({}, timeline, '');
+    assert.equal(timeline.open, true);
+    timeline.inspecting = true;
+    app.updatePiReportPreview({}, timeline, 'new draft');
+    assert.equal(timeline.open, true);
+});

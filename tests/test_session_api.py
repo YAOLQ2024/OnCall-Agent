@@ -94,6 +94,8 @@ def integrated_app(tmp_path, monkeypatch):
     monkeypatch.setattr(main.vector_store_manager, "close", AsyncMock())
     monkeypatch.setattr(main.parent_document_service, "initialize", Mock())
     monkeypatch.setattr(main.supervisor_router, "initialize", Mock())
+    monkeypatch.setattr(main.builtin_mcp_service, "start", AsyncMock())
+    monkeypatch.setattr(main.builtin_mcp_service, "close", AsyncMock())
     monkeypatch.setattr(main.mcp_registry, "start", AsyncMock())
     monkeypatch.setattr(main.mcp_registry, "close", AsyncMock())
     monkeypatch.setattr(main, "flush_langsmith", Mock())
@@ -162,6 +164,7 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
     original_run = service.pi_runner.stream_run
 
     async def run_with_activity(prompt, workspace, cfg):
+        yield PiStreamEvent(type="turn_start", data={"turn_index": 1})
         yield PiStreamEvent(type="text_delta", message="先检查服务是否有错误日志。")
         args = {"command": "head artifacts/service.log", "api_key": "another-private-marker"}
         yield PiStreamEvent(type="tool_start", data={"tool_call_id": "read-1", "tool_name": "bash", "args": args})
@@ -169,7 +172,11 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
             "tool_call_id": "read-1", "tool_name": "bash", "args": args, "duration_ms": 19,
             "output_preview": "line 1: HTTP 503, Authorization: Bearer local-private-marker",
         })
+        yield PiStreamEvent(type="turn_end", data={"turn_index": 1})
+        yield PiStreamEvent(type="turn_start", data={"turn_index": 2})
         async for event in original_run(prompt, workspace, cfg):
+            if event.type == "complete":
+                yield PiStreamEvent(type="turn_end", data={"turn_index": 2})
             yield event
 
     monkeypatch.setattr(service.pi_runner, "stream_run", run_with_activity)
@@ -180,12 +187,20 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
         assert "private-marker" not in response.text
         streamed = [event["data"] for event in stream if event["type"] == "aiops_progress"]
         assert any(event.get("stage") == "assistant_progress" for event in streamed)
-        assert any(event["type"] == "tool_start" and event["tool_call_id"] == "read-1" for event in streamed)
+        assert any(event["type"] == "tool_start" and event["tool_call_id"] == "read-1"
+                   and event["turn_index"] == 1 for event in streamed)
+        boundaries = [(event["stage"], event["turn_index"]) for event in streamed
+                      if event.get("stage", "").startswith("pi_turn_")]
+        assert boundaries == [("pi_turn_start", 1), ("pi_turn_end", 1),
+                              ("pi_turn_start", 2), ("pi_turn_end", 2)]
         detail = client.get("/api/sessions/activity-1")
         assert "private-marker" not in detail.text
         trace = detail.json()["data"]["messages"][-1]["execution_trace"]
         step = next(event["data"] for event in trace if event["data"].get("tool_call_id") == "read-1")
         assert step["type"] == "step_complete" and step["duration_ms"] == 19
+        assert step["turn_index"] == 1
+        assert [(event["data"]["stage"], event["data"]["turn_index"]) for event in trace
+                if event["data"].get("stage", "").startswith("pi_turn_")] == boundaries
         assert step["command_preview"] == "head artifacts/service.log"
         assert "HTTP 503" in step["result_preview"] and "[redacted]" in step["result_preview"]
 
@@ -194,6 +209,103 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
         ])
         old_detail = client.get("/api/sessions/old-activity")
         assert old_detail.status_code == 200 and "old-secret" not in old_detail.text
+
+
+def test_pi_report_preview_streams_before_verified_report_and_stays_out_of_history(integrated_app, monkeypatch):
+    app, db, _, _, service = integrated_app
+    submission = ToolCallTrace(tool_call_id="submit", tool_name="submit_diagnosis", args={
+        "level": "insufficient_evidence", "explanation": "Known verified report.",
+    })
+
+    async def streaming_pi(prompt, workspace, cfg):
+        yield PiStreamEvent(type="turn_start", data={"turn_index": 1})
+        yield PiStreamEvent(type="text_delta", message="正在调查")
+        yield PiStreamEvent(type="report_preview", message="初步结")
+        yield PiStreamEvent(type="report_preview", message="初步结论。")
+        yield PiStreamEvent(type="tool_end", data=submission.model_dump())
+        yield PiStreamEvent(type="turn_end", data={"turn_index": 1})
+        result = PiRunResult(run_id=workspace.run_id, provider=cfg.provider, model=cfg.model,
+                             settled=True, status="completed", final_text="draft", tool_traces=[submission])
+        yield PiStreamEvent(type="complete", data=result.model_dump())
+
+    monkeypatch.setattr(service.pi_runner, "stream_run", streaming_pi)
+    with TestClient(app) as client:
+        client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
+        response = client.post("/api/chat_stream", json={"Id": "report-preview", "Question": "aiops status"})
+    stream = events(response)
+    previews = [item["text"] for item in stream if item["type"] == "report_preview"]
+    assert previews == ["初步结", "初步结论。"]
+    first_preview = next(i for i, event in enumerate(stream) if event["type"] == "report_preview")
+    final_tool = next(i for i, event in enumerate(stream) if event.get("data", {}).get("type") == "step_complete")
+    assert first_preview < final_tool
+    assert stream[-1]["type"] == "done"
+    assert "初步结论" not in stream[-1]["data"]["answer"]
+    saved = db.get_messages("report-preview", "sre_alice")[-1]
+    assert saved.message_id == stream[-1]["data"]["message_id"]
+    assert saved.content == stream[-1]["data"]["answer"]
+    assert all(item["type"] != "report_preview" for item in saved.execution_trace)
+
+
+def test_reply_feedback_is_owned_updateable_replayed_and_cascades(integrated_app):
+    app, db, _, _, _ = integrated_app
+    session = "user-feedback"
+    user_message = db.record_message(session, "user", "question", "sre_alice")
+    assistant = db.record_message(session, "assistant", "reply", "sre_alice")
+    path = f"/api/sessions/{session}/messages/{assistant}/feedback"
+    with TestClient(app) as client:
+        assert client.put(path, json={"rating": "down"}).status_code == 401
+        client.post("/api/auth/login", json={"username": "bob", "password": "123456"}).raise_for_status()
+        assert client.put(path, json={"rating": "down"}).status_code == 404
+        client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
+        assert client.put(path.replace(str(assistant) + "/feedback", str(user_message) + "/feedback"),
+                          json={"rating": "up"}).status_code == 404
+        assert client.put(path, json={"rating": "invalid"}).status_code == 422
+        for choice in ("down", "up", None, "down", "down"):
+            response = client.put(path, json={"rating": choice})
+            assert response.json()["data"]["rating"] == choice
+            messages = client.get(f"/api/sessions/{session}").json()["data"]["messages"]
+            assert messages[-1]["message_id"] == assistant
+            assert messages[-1]["feedback"] == choice
+        with db._get_connection() as connection:
+            assert [tuple(row) for row in connection.execute("SELECT message_id, rating FROM message_feedback")
+                    ] == [(assistant, "down")]
+        assert client.delete(f"/api/sessions/{session}").status_code == 200
+    with db._get_connection() as connection:
+        assert not connection.execute("SELECT 1 FROM message_feedback").fetchone()
+
+
+def test_legacy_pi_history_restores_only_matched_rounds(integrated_app):
+    app, db, _, _, service = integrated_app
+    session = "legacy-pi-rounds"
+    workspace = service.sandbox_manager.get_or_create_session_workspace("sre_alice", session)
+    history = service.sandbox_manager.get_session_store_dir(workspace) / "session.jsonl"
+    records = [
+        {"role": "user", "content": "synthetic question"},
+        {"role": "assistant", "content": [{"type": "toolCall", "id": "log-1"}]},
+        {"role": "toolResult", "toolCallId": "log-1"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "private mock reasoning"},
+                                         {"type": "toolCall", "id": "trace-1"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "already saved"}]},
+        {"role": "user", "content": "another prompt"},
+        {"role": "assistant", "content": [{"type": "toolCall", "id": "unrelated"}]},
+    ]
+    history.write_text("\n".join(json.dumps({"type": "message", "message": item}) for item in records),
+                       encoding="utf-8")
+    trace = [
+        {"type": "aiops_progress", "data": {"type": "status", "stage": "assistant_progress", "message": "准备查询日志"}},
+        *[{"type": "aiops_progress", "data": {"type": "step_complete", "tool_call_id": call_id,
+                                            "result_preview": "preview"}} for call_id in ("log-1", "trace-1")],
+    ]
+    db.record_message(session, "assistant", "prior report", "sre_alice", execution_trace=trace)
+    with TestClient(app) as client:
+        client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
+        response = client.get(f"/api/sessions/{session}")
+        response.raise_for_status()
+    replay = response.json()["data"]["messages"][-1]["execution_trace"]
+    assert [event["data"]["turn_index"] for event in replay] == [1, 1, 2, 3]
+    assert [event["data"]["result_preview"] for event in replay[1:3]] == ["preview", "preview"]
+    assert "private mock reasoning" not in response.text
+    assert db.get_messages(session, "sre_alice")[-1].execution_trace == trace
 
 
 @pytest.mark.asyncio

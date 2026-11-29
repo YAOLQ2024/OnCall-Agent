@@ -16,7 +16,10 @@ from typing import Any
 
 from loguru import logger
 
-from app.agent.pi_harness.diagnosis import EVIDENCE_TOOLS, evidence_payload
+from app.agent.pi_harness.diagnosis import (
+    EVIDENCE_TOOLS, evidence_payload, render_diagnosis, submitted_diagnosis, validate_diagnosis,
+)
+from app.agent.pi_harness.diagnosis_preview import DiagnosisPreview
 
 from app.agent.pi_harness.models import (
     HarnessUsage,
@@ -238,6 +241,11 @@ class PiRpcRunner:
                 allowed_dirs.append(skill_dir)
 
         remote_servers = config.pi_remote_mcp_servers() if cfg.use_managed_mcp else {}
+        shared_builtins = (
+            config.pi_builtin_http_servers()
+            if cfg.use_managed_mcp and not cfg.eval_fixture_dir and not cfg.mcp_config_path
+            else {}
+        )
         fixture_dir = Path(cfg.eval_fixture_dir) if cfg.eval_fixture_dir else None
         if fixture_dir is not None and not fixture_dir.is_absolute():
             fixture_dir = (self.repo_root / fixture_dir).resolve()
@@ -259,6 +267,7 @@ class PiRpcRunner:
                     repo_root=self.repo_root,
                     eval_fixture_dir=fixture_dir,
                     remote_servers=remote_servers,
+                    builtin_http_servers=shared_builtins,
                     require_live_data=config.oncall_require_live_data,
                 )
 
@@ -289,7 +298,7 @@ class PiRpcRunner:
                 **(extra_env or {}),
                 "ONCALL_MCP_INVENTORY_FILE": str(inventory_file),
                 "ONCALL_REMOTE_MCP_PREFIXES": ",".join(
-                    f"mcp__{name.replace('-', '_')}__" for name in remote_servers
+                    f"mcp__{name.replace('-', '_')}__" for name in (shared_builtins | remote_servers)
                 ),
             },
         )
@@ -316,6 +325,7 @@ class PiRpcRunner:
             fixture_metric_window=fixture_metric_window,
         )
         text_chunks: list[str] = []
+        diagnosis_preview = DiagnosisPreview()
         active_tools: dict[str, ToolCallTrace] = {}
         turns = 0
         prompt_id = f"req-{sandbox.run_id}"
@@ -387,8 +397,14 @@ class PiRpcRunner:
                         })
                     inventory_file.unlink(missing_ok=True)
 
-                if rtype == "turn_start":
-                    turns += 1
+                if rtype in {"turn_start", "turn_end"}:
+                    if rtype == "turn_start":
+                        if diagnosis_preview.visible:
+                            yield PiStreamEvent(type="report_preview")
+                        diagnosis_preview = DiagnosisPreview()
+                        turns += 1
+                    if turns:
+                        yield PiStreamEvent(type=rtype, data={"turn_index": turns})
                     continue
 
                 if rtype == "message_update":
@@ -400,6 +416,10 @@ class PiRpcRunner:
                             yield PiStreamEvent(type="text_delta", message=delta)
                     elif ev.get("type") == "error":
                         result.errors.append(str(ev))
+                    else:
+                        preview = diagnosis_preview.consume(ev)
+                        if preview is not None:
+                            yield PiStreamEvent(type="report_preview", message=preview)
                     continue
 
                 if rtype == "message_end":
@@ -416,6 +436,8 @@ class PiRpcRunner:
                 if rtype == "tool_execution_start":
                     tc_id = str(record.get("toolCallId", ""))
                     t_name = str(record.get("toolName", "unknown"))
+                    if t_name != "submit_diagnosis" and diagnosis_preview.invalidate():
+                        yield PiStreamEvent(type="report_preview")
                     trace = ToolCallTrace(
                         tool_call_id=tc_id,
                         tool_name=t_name,
@@ -457,6 +479,8 @@ class PiRpcRunner:
                     artifact = details.get("offloaded_artifact") if isinstance(details, dict) else None
                     trace.evidence = _extract_evidence(trace, out_text, artifact, sandbox)
                     result.tool_traces.append(trace)
+                    if t_name == "submit_diagnosis" and (is_err or blocked_code) and diagnosis_preview.invalidate():
+                        yield PiStreamEvent(type="report_preview")
 
                     if offloaded_path and offloaded_path not in result.offloaded_artifacts:
                         result.offloaded_artifacts.append(offloaded_path)
@@ -528,12 +552,16 @@ class PiRpcRunner:
         if result.status != "timeout":
             if result.aborted:
                 result.status = "aborted"
-            elif result.exit_code == 0 and result.settled and not result.errors and result.final_text:
+            elif result.exit_code == 0 and result.settled and not result.errors and (
+                result.final_text or submitted_diagnosis(result) is not None
+            ):
                 result.status = "completed"
+                if not result.final_text:
+                    result.final_text = render_diagnosis(validate_diagnosis(result))
             elif not result.errors:
                 result.errors.append(
                     f"Pi exited with code {result.exit_code} before successful settlement."
-                    if not result.settled or result.exit_code != 0 else "Pi returned an empty response."
+                    if not result.settled or result.exit_code != 0 else "Pi returned neither text nor a valid diagnosis submission."
                 )
         if stderr_tail and result.status != "completed":
             logger.debug("Pi RPC exited with stderr output (run {}, exit {}).", sandbox.run_id, result.exit_code)

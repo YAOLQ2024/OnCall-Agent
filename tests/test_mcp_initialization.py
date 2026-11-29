@@ -59,9 +59,18 @@ async def offline(**kwargs):
     raise ConnectionError("offline")
 
 
-def test_local_defaults_use_framework_managed_stdio():
-    settings = Settings(_env_file=None)
-    for name, connection in settings.mcp_servers.items():
+def test_local_defaults_share_managed_http_and_explicit_stdio_is_available():
+    settings = Settings(_env_file=None, mcp_cls_transport="streamable-http", mcp_monitor_transport="streamable-http",
+                        mcp_cls_url="http://localhost:8003/mcp", mcp_monitor_url="http://localhost:8004/mcp",
+                        mcp_auto_start=True)
+    assert settings.managed_builtin_mcp_ports == {"cls": 8003, "monitor": 8004}
+    for name, port in settings.managed_builtin_mcp_ports.items():
+        assert settings.mcp_servers[name] == {"transport": "streamable-http", "url": f"http://127.0.0.1:{port}/mcp"}
+        assert settings.pi_builtin_http_servers()[name]["url"] == settings.mcp_servers[name]["url"]
+
+    stdio = settings.model_copy(update={"mcp_cls_transport": "stdio", "mcp_monitor_transport": "stdio"})
+    assert stdio.managed_builtin_mcp_ports == {} and stdio.pi_builtin_http_servers() == {}
+    for name, connection in stdio.mcp_servers.items():
         assert connection["transport"] == "stdio"
         assert connection["command"] == sys.executable
         assert connection["args"][-1] == "--stdio"
@@ -71,8 +80,44 @@ def test_local_defaults_use_framework_managed_stdio():
 def test_external_http_is_preserved_and_local_management_can_be_disabled():
     settings = Settings(_env_file=None, mcp_cls_url="https://mcp.example.invalid/mcp")
     assert settings.mcp_servers["cls"]["transport"] == "streamable-http"
+    assert "cls" not in settings.managed_builtin_mcp_ports
     external = Settings(_env_file=None, mcp_auto_start=False)
+    assert external.managed_builtin_mcp_ports == {}
     assert all(connection["transport"] == "streamable-http" for connection in external.mcp_servers.values())
+
+
+@pytest.mark.asyncio
+async def test_builtin_mcp_lifecycle_reuses_existing_listener_and_closes_owned_process(monkeypatch):
+    from app.services import builtin_mcp_service as module
+
+    class Process:
+        returncode = None
+        exited = asyncio.Event()
+
+        def terminate(self):
+            self.returncode = 0
+            self.exited.set()
+
+        async def wait(self):
+            await self.exited.wait()
+            return self.returncode
+
+    process = Process()
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(module, "_listening", AsyncMock(side_effect=lambda port: port == 8003 or spawn.called))
+    monkeypatch.setenv("ONCALL_EVAL_FIXTURE_DIR", "/temporary/eval")
+    settings = Settings(_env_file=None, mcp_auto_start=True, oncall_require_live_data=False,
+                        mcp_cls_transport="streamable-http", mcp_monitor_transport="streamable-http",
+                        mcp_cls_url="http://localhost:8003/mcp", mcp_monitor_url="http://localhost:8004/mcp")
+    manager = module.BuiltinMCPService(settings)
+    async with manager:
+        await manager.start()
+        spawn.assert_awaited_once()
+        assert spawn.call_args.args[-1].endswith("monitor_server.py")
+        assert "ONCALL_EVAL_FIXTURE_DIR" not in spawn.call_args.kwargs["env"]
+        assert process.returncode is None
+    assert process.returncode == 0
 
 
 def test_invalid_mcp_url_does_not_prevent_local_tools_initialization():

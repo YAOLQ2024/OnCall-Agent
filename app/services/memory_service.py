@@ -66,9 +66,13 @@ class MemoryService:
             finally:
                 conn.execute("RELEASE memory_candidates")
 
-        sessions.record_message(session_id, "assistant", answer, uid, after_insert=enqueue if kinds else None,
-                                execution_trace=execution_trace)
-        return {"memory_job_id": jobs[0], "memory_job_ids": jobs} if jobs else {}
+        message_id = sessions.record_message(
+            session_id, "assistant", answer, uid, after_insert=enqueue if kinds else None, execution_trace=execution_trace,
+        )
+        metadata = {"message_id": message_id}
+        if jobs:
+            metadata.update(memory_job_id=jobs[0], memory_job_ids=jobs)
+        return metadata
 
     @staticmethod
     def response(snapshot: ProfileSnapshot) -> dict:

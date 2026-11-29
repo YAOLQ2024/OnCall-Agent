@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_BUILTIN_MCP_PORTS = {"cls": 8003, "monitor": 8004}
+
 
 class Settings(BaseSettings):
     """应用配置"""
@@ -272,42 +274,60 @@ class Settings(BaseSettings):
         return servers
 
     @property
-    def mcp_servers(self) -> Dict[str, Dict[str, Any]]:
-        """获取完整的 MCP 服务器配置（内置服务 + 外部 mcp_servers.json 动态挂载）"""
+    def builtin_mcp_connections(self) -> dict[str, dict[str, Any]]:
         root = Path(__file__).resolve().parents[1]
         servers = {
-            "cls": {
-                "transport": self.mcp_cls_transport,
-                "url": self.mcp_cls_url,
-            },
-            "monitor": {
-                "transport": self.mcp_monitor_transport,
-                "url": self.mcp_monitor_url,
-            }
+            "cls": {"transport": self.mcp_cls_transport, "url": self.mcp_cls_url},
+            "monitor": {"transport": self.mcp_monitor_transport, "url": self.mcp_monitor_url},
         }
-        # 1. 规范化内置服务（如果支持 stdio 自动启动）
-        for name in list(servers.keys()):
-            connection = servers[name]
-            try:
-                url = urlsplit(connection.get("url", ""))
-                local_builtin = (
-                    url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
-                    and url.port == {"cls": 8003, "monitor": 8004}.get(name)
-                    and url.path.rstrip("/") == "/mcp"
-                    and not url.username and not url.password and not url.query and not url.fragment
-                )
-            except ValueError:
-                # MCP 地址错误交给后台发现报告，不阻止主应用和知识库启动。
-                local_builtin = False
-            if connection.get("transport") == "stdio" or (
-                self.mcp_auto_start and connection.get("transport") == "streamable-http" and local_builtin
-            ):
+        managed = self.managed_builtin_mcp_ports
+        for name, connection in servers.items():
+            if connection["transport"] == "stdio":
                 servers[name] = {
                     "transport": "stdio", "command": sys.executable,
                     "args": ["-u", str(root / "mcp_servers" / f"{name}_server.py"), "--stdio"],
                     "cwd": str(root), "encoding": "utf-8",
                 }
+            elif name in managed:
+                connection["url"] = f"http://127.0.0.1:{managed[name]}/mcp"
+        return servers
 
+    @property
+    def managed_builtin_mcp_ports(self) -> dict[str, int]:
+        if not self.mcp_auto_start:
+            return {}
+        configured = {
+            "cls": (self.mcp_cls_transport, self.mcp_cls_url),
+            "monitor": (self.mcp_monitor_transport, self.mcp_monitor_url),
+        }
+        managed = {}
+        for name, (transport, address) in configured.items():
+            if transport != "streamable-http":
+                continue
+            try:
+                url = urlsplit(address)
+                if (
+                    url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+                    and url.port == _BUILTIN_MCP_PORTS[name] and url.path.rstrip("/") == "/mcp"
+                    and not (url.username or url.password or url.query or url.fragment)
+                ):
+                    managed[name] = url.port
+            except ValueError:
+                # The MCP registry reports invalid addresses without blocking the application.
+                continue
+        return managed
+
+    def pi_builtin_http_servers(self) -> dict[str, dict[str, Any]]:
+        return {
+            name: {"type": "streamable-http", "url": conn["url"], "exposure": "direct", "timeout": self.mcp_tool_timeout}
+            for name, conn in self.builtin_mcp_connections.items() if conn["transport"] == "streamable-http"
+        }
+
+    @property
+    def mcp_servers(self) -> Dict[str, Dict[str, Any]]:
+        root = Path(__file__).resolve().parents[1]
+        # 合并内置和外部 MCP 服务。
+        servers = self.builtin_mcp_connections
         # 2. 读取并合并外部 mcp_servers.json
         raw_custom = self.read_custom_mcp_config()
         # 兼容 {"mcpServers": {...}} 格式（与 Cline / Claude Desktop 完全通用）

@@ -145,6 +145,17 @@ def _expected_metric_tools_for_fault(fault_type: str) -> set[str] | None:
     return None
 
 
+def submitted_diagnosis(result: PiRunResult) -> DiagnosisVerdict | None:
+    args = next((
+        trace.args for trace in reversed(result.tool_traces)
+        if trace.tool_name == "submit_diagnosis" and not trace.is_error and not trace.blocked_code
+    ), None)
+    try:
+        return DiagnosisVerdict.model_validate(args)
+    except ValidationError:
+        return None
+
+
 def validate_diagnosis(result: PiRunResult) -> DiagnosisVerdict:
     traces = [item for item in result.tool_traces if not item.is_error and not item.blocked_code]
     evidence_traces = [trace for trace in traces if trace.evidence]
@@ -153,10 +164,8 @@ def validate_diagnosis(result: PiRunResult) -> DiagnosisVerdict:
         actual[trace.tool_call_id] = trace
         if trace.evidence_id:
             actual[trace.evidence_id] = trace
-    submitted = next((t.args for t in reversed(traces) if t.tool_name == "submit_diagnosis"), None)
-    try:
-        verdict = DiagnosisVerdict.model_validate(submitted)
-    except ValidationError:
+    verdict = submitted_diagnosis(result)
+    if verdict is None:
         return DiagnosisVerdict(
             level="insufficient_evidence",
             evidence_ids=[(t.evidence_id or t.tool_call_id) for t in evidence_traces][-12:],
