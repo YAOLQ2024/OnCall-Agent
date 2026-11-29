@@ -12,6 +12,7 @@ from app.models.memory import (
     IncidentCreate, MessageID, ProfileValues, ResponsePreference, ShortText, StructuredProfileValues,
 )
 from app.storage.memory_jobs import INCIDENT_JOB, PROFILE_JOB, SOURCE_OMISSION
+from app.utils.redaction import redact_text as _redact
 
 _DURABLE = re.compile(r"记住|记下来|以后|今后|长期|从今往后|默认|\b(?:remember|from now on|always|by default)\b", re.I)
 _TEMPORARY = re.compile(r"这次|本轮|这轮|仅此|临时|假设|模拟|演练|别记|不要记|不用记|不必记|"
@@ -27,22 +28,6 @@ _NEGATED_DETAIL = re.compile(r"(?:不要|别|不用|无需|不必)(?:太|那么)
 _INCIDENT = re.compile(r"告警|故障|报错|异常|宕机|恢复|超时|oom|crash|incident|outage|err[-_]|\b5\d{2}\b", re.I)
 _OBSERVATION = re.compile(r"根因|观测|监控|日志|复盘|排查|重启|回滚|证据|metrics?|logs?|rollback|investigat", re.I)
 _HYPOTHETICAL = re.compile(r"假设|举例|是什么|什么意思|演练|\b(?:what is|hypothetical|example)\b", re.I)
-_BEARER = re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]+", re.I)
-_SECRET = re.compile(
-    r"""(?i)(?P<key>(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization|密码|令牌)
-    ["']?\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;}&]+)""", re.X,
-)
-_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
-_PEM = re.compile(r"-----BEGIN [^-]+PRIVATE KEY-----.*?(?:-----END [^-]+PRIVATE KEY-----|\Z)", re.S)
-_URI_CREDENTIALS = re.compile(r"(://)[^\s/@:]+:[^\s/@]+@")
-
-
-def _redact(text):
-    text = _PEM.sub("[redacted]", text)
-    text = _JWT.sub("[redacted]", text)
-    text = _BEARER.sub("[redacted]", text)
-    text = _URI_CREDENTIALS.sub(r"\1[redacted]@", text)
-    return _SECRET.sub(r"\g<key>[redacted]", text)
 
 
 def durable_preference(text):

@@ -5,7 +5,8 @@ class OnCallAegntApp {
     constructor() {
         this.apiBaseUrl = '/api';
         this.isKnowledgeBusy = false;
-        this.currentMode = 'stream'; // 默认开启流式推演模式，实时展示路由与思考轨迹
+        this.generationCatalog = null;
+        this.generationSelection = null;
         this.sessionId = this.generateSessionId();
         this.isStreaming = false;
         this.currentChatHistory = []; // 当前对话的消息历史
@@ -20,6 +21,7 @@ class OnCallAegntApp {
         this.authVersion = 0;
         this.authBusy = false;
         this.pendingAuthRequests = new Set();
+        this.webhookEventsRequest = 0;
         window.addEventListener('storage', (event) => {
             if (event.key !== 'oncall_access_token') return;
             this.clearAuthState();
@@ -95,8 +97,35 @@ class OnCallAegntApp {
         }
 
         try {
-            const html = marked.parse(content);
-            return html;
+            const renderer = new marked.Renderer();
+            renderer.html = raw => this.escapeHtml(raw);
+            const safeAddress = href => {
+                try {
+                    const address = new URL(href, window.location.href);
+                    return ['http:', 'https:'].includes(address.protocol) ? address.href : null;
+                } catch {
+                    return null;
+                }
+            };
+            renderer.link = (href, title, text) => {
+                const address = safeAddress(href);
+                if (!address) return text;
+                const link = document.createElement('a');
+                link.href = address;
+                if (title) link.title = title;
+                link.innerHTML = text;
+                return link.outerHTML;
+            };
+            renderer.image = (href, title, text) => {
+                const address = safeAddress(href);
+                if (!address) return this.escapeHtml(text);
+                const image = document.createElement('img');
+                image.src = address;
+                image.alt = text;
+                if (title) image.title = title;
+                return image.outerHTML;
+            };
+            return marked.parse(content, { renderer });
         } catch (e) {
             console.error('Markdown 渲染失败:', e);
             return this.escapeHtml(content);
@@ -130,9 +159,14 @@ class OnCallAegntApp {
         this.toolsBtn = document.getElementById('toolsBtn');
         this.toolsMenu = document.getElementById('toolsMenu');
         this.uploadFileItem = document.getElementById('uploadFileItem');
-        this.modeSelectorBtn = document.getElementById('modeSelectorBtn');
-        this.modeDropdown = document.getElementById('modeDropdown');
-        this.currentModeText = document.getElementById('currentModeText');
+        this.modelSelectorBtn = document.getElementById('modelSelectorBtn');
+        this.selectedModelName = document.getElementById('selectedModelName');
+        this.selectedEffortText = document.getElementById('selectedEffortText');
+        this.modelPicker = document.getElementById('modelPicker');
+        this.modelPickerStatus = document.getElementById('modelPickerStatus');
+        this.modelOptions = document.getElementById('modelOptions');
+        this.effortPicker = document.getElementById('effortPicker');
+        this.effortOptions = document.getElementById('effortOptions');
         this.fileInput = document.getElementById('fileInput');
         this.knowledgeBtn = document.getElementById('knowledgeBtn');
         this.knowledgeDialog = document.getElementById('knowledgeDialog');
@@ -149,12 +183,20 @@ class OnCallAegntApp {
         this.toolStatusList = document.getElementById('toolStatusList');
         this.refreshToolsBtn = document.getElementById('refreshToolsBtn');
         this.toolStatusNotice = document.getElementById('toolStatusNotice');
+        this.webhookEventsBtn = document.getElementById('webhookEventsBtn');
+        this.webhookEventsDialog = document.getElementById('webhookEventsDialog');
+        this.closeWebhookEventsBtn = document.getElementById('closeWebhookEventsBtn');
+        this.refreshWebhookEventsBtn = document.getElementById('refreshWebhookEventsBtn');
+        this.webhookEventsStatus = document.getElementById('webhookEventsStatus');
+        this.webhookEventsList = document.getElementById('webhookEventsList');
 
         // 聊天区域元素
+        this.chatViewport = document.getElementById('chatViewport');
         this.chatMessages = document.getElementById('chatMessages');
         this.loadingOverlay = document.getElementById('loadingOverlay');
         this.chatContainer = document.querySelector('.chat-container');
-        this.welcomeGreeting = document.getElementById('welcomeGreeting');
+        this.workspaceSidebar = document.getElementById('workspaceSidebar');
+        this.sidebarToggle = document.getElementById('sidebarToggle');
         this.chatHistoryList = document.getElementById('chatHistoryList');
 
         // 登录与用户元素
@@ -226,6 +268,31 @@ class OnCallAegntApp {
             this.logoutBtn.addEventListener('click', () => this.logout());
         }
 
+        if (this.sidebarToggle && this.workspaceSidebar) {
+            this.sidebarToggle.addEventListener('click', () => {
+                this.setSidebarOpen(this.sidebarToggle.getAttribute('aria-expanded') !== 'true');
+            });
+            document.addEventListener('click', (event) => {
+                if (this.sidebarToggle.contains(event.target)) return;
+                const opensWorkspace = event.target.closest?.('#newChatBtn, .sidebar-nav button, .history-item-content');
+                if (opensWorkspace || !this.workspaceSidebar.contains(event.target)) this.setSidebarOpen(false);
+            });
+        }
+
+        document.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            if (this.modelSelectorBtn?.getAttribute('aria-expanded') === 'true') {
+                this.closeModelPicker();
+                this.modelSelectorBtn.focus();
+            } else if (this.toolsBtn?.getAttribute('aria-expanded') === 'true') {
+                this.closeToolsMenu();
+                this.toolsBtn.focus();
+            } else if (this.sidebarToggle?.getAttribute('aria-expanded') === 'true') {
+                this.setSidebarOpen(false);
+                this.sidebarToggle.focus();
+            }
+        });
+
         // 首屏排障场景快捷卡片一键提问
         const scenarioCards = document.querySelectorAll('.scenario-card[data-prompt]');
         scenarioCards.forEach(card => {
@@ -244,31 +311,22 @@ class OnCallAegntApp {
             this.newChatBtn.addEventListener('click', () => this.newChat());
         }
 
-        // 模式选择下拉菜单
-        if (this.modeSelectorBtn) {
-            this.modeSelectorBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                this.toggleModeDropdown();
+        if (this.modelSelectorBtn) {
+            this.modelSelectorBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                this.closeToolsMenu();
+                if (this.modelPicker.hidden) {
+                    this.modelPicker.hidden = false;
+                    this.modelSelectorBtn.setAttribute('aria-expanded', 'true');
+                    this.loadGenerationCatalog();
+                } else {
+                    this.closeModelPicker();
+                }
+            });
+            document.addEventListener('click', (event) => {
+                if (!event.composedPath().includes(this.modelPicker)) this.closeModelPicker();
             });
         }
-
-        // 下拉菜单项点击
-        const dropdownItems = document.querySelectorAll('.dropdown-item');
-        dropdownItems.forEach(item => {
-            item.addEventListener('click', (e) => {
-                const mode = item.getAttribute('data-mode');
-                this.selectMode(mode);
-                this.closeModeDropdown();
-            });
-        });
-
-        // 点击外部关闭下拉菜单
-        document.addEventListener('click', (e) => {
-            if (!this.modeSelectorBtn.contains(e.target) &&
-                !this.modeDropdown.contains(e.target)) {
-                this.closeModeDropdown();
-            }
-        });
 
         // 发送消息
         if (this.sendButton) {
@@ -276,6 +334,8 @@ class OnCallAegntApp {
         }
 
         if (this.messageInput) {
+            this.messageInput.addEventListener('input', () => this.updateComposer());
+            window.addEventListener('resize', () => this.updateComposer());
             this.messageInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                     e.preventDefault();
@@ -288,6 +348,7 @@ class OnCallAegntApp {
         if (this.toolsBtn) {
             this.toolsBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
+                this.closeModelPicker();
                 this.toggleToolsMenu();
             });
         }
@@ -323,6 +384,22 @@ class OnCallAegntApp {
             this.reindexDirectory();
         });
         this.refreshToolsBtn.addEventListener('click', () => this.refreshTools());
+        if (this.webhookEventsBtn) {
+            this.webhookEventsBtn.addEventListener('click', () => this.openWebhookEventsDialog());
+        }
+        if (this.closeWebhookEventsBtn && this.webhookEventsDialog) {
+            this.closeWebhookEventsBtn.addEventListener('click', () => this.webhookEventsDialog.close());
+        }
+        if (this.refreshWebhookEventsBtn) {
+            this.refreshWebhookEventsBtn.addEventListener('click', () => this.loadWebhookEvents());
+        }
+        if (this.webhookEventsDialog) {
+            this.webhookEventsDialog.addEventListener('click', (event) => {
+                if (event.target === this.webhookEventsDialog) {
+                    this.webhookEventsDialog.close();
+                }
+            });
+        }
     }
 
     async loadToolStatus() {
@@ -403,12 +480,18 @@ class OnCallAegntApp {
         }
     }
 
+    setSidebarOpen(open) {
+        this.workspaceSidebar?.classList.toggle('is-open', open);
+        this.sidebarToggle?.setAttribute('aria-expanded', String(open));
+    }
+
     // 切换工具菜单显示/隐藏
     toggleToolsMenu() {
         if (this.toolsMenu && this.toolsBtn) {
             const wrapper = this.toolsBtn.closest('.tools-btn-wrapper');
             if (wrapper) {
-                wrapper.classList.toggle('active');
+                const open = wrapper.classList.toggle('active');
+                this.toolsBtn.setAttribute('aria-expanded', String(open));
             }
         }
     }
@@ -419,6 +502,7 @@ class OnCallAegntApp {
             const wrapper = this.toolsBtn.closest('.tools-btn-wrapper');
             if (wrapper) {
                 wrapper.classList.remove('active');
+                this.toolsBtn.setAttribute('aria-expanded', 'false');
             }
         }
     }
@@ -464,16 +548,10 @@ class OnCallAegntApp {
         // 生成新的会话ID
         this.sessionId = this.generateSessionId();
 
-        // 保持当前所选执行引擎模式并刷新UI
         this.updateUI();
 
         // 重新设置居中样式（确保对话框居中显示）
         this.checkAndSetCentered();
-
-        // 确保容器有过渡动画
-        if (this.chatContainer) {
-            this.chatContainer.style.transition = 'all 0.5s ease';
-        }
 
         // 更新历史对话列表
         this.renderChatHistory();
@@ -787,9 +865,25 @@ class OnCallAegntApp {
         this.chatHistories = [];
         this.isCurrentChatFromHistory = false;
         if (this.chatMessages) this.chatMessages.innerHTML = '';
+        if (this.messageInput) {
+            this.messageInput.value = '';
+            this.updateComposer();
+        }
+        this.setSidebarOpen(false);
+        this.generationCatalog = null;
+        this.generationSelection = null;
+        this.closeModelPicker();
+        this.updateModelLabel();
         if (this.loginPassword) this.loginPassword.value = '';
         if (this.knowledgeDialog?.open) this.knowledgeDialog.close();
         if (this.knowledgeResultDetails) this.knowledgeResultDetails.textContent = '';
+        this.webhookEventsRequest = (this.webhookEventsRequest || 0) + 1;
+        if (this.webhookEventsDialog?.open) this.webhookEventsDialog.close();
+        if (this.webhookEventsList) {
+            if (typeof this.webhookEventsList.replaceChildren === 'function') this.webhookEventsList.replaceChildren();
+            else if (Array.isArray(this.webhookEventsList.children)) this.webhookEventsList.children.length = 0;
+        }
+        if (this.webhookEventsStatus) this.webhookEventsStatus.textContent = '尚未加载记录';
         this.sessionId = this.generateSessionId();
         this.renderChatHistory();
         this.checkAndSetCentered();
@@ -1071,76 +1165,107 @@ class OnCallAegntApp {
         }
     }
 
-    // 切换模式下拉菜单
-    toggleModeDropdown() {
-        if (this.modeSelectorBtn && this.modeDropdown) {
-            const wrapper = this.modeSelectorBtn.closest('.mode-selector-wrapper');
-            if (wrapper) {
-                wrapper.classList.toggle('active');
-            }
-        }
+    closeModelPicker() {
+        if (this.modelPicker) this.modelPicker.hidden = true;
+        this.modelSelectorBtn?.setAttribute('aria-expanded', 'false');
     }
 
-    // 关闭模式下拉菜单
-    closeModeDropdown() {
-        if (this.modeSelectorBtn && this.modeDropdown) {
-            const wrapper = this.modeSelectorBtn.closest('.mode-selector-wrapper');
-            if (wrapper) {
-                wrapper.classList.remove('active');
-            }
-        }
-    }
-
-    // 选择模式
-    selectMode(mode) {
-        if (this.isStreaming) {
-            this.showNotification('请等待当前对话完成后再切换模式', 'warning');
+    async loadGenerationCatalog() {
+        if (this.generationCatalog) {
+            this.renderModelPicker();
             return;
         }
-
-        this.currentMode = mode;
-        this.updateUI();
-
-        const modeNames = {
-            'quick': '快速直出',
-            'stream': '流式推演'
-        };
-
-        this.showNotification(`已切换到${modeNames[mode]}模式`, 'info');
+        const version = this.authVersion;
+        this.modelPickerStatus.hidden = false;
+        this.modelPickerStatus.textContent = '正在读取模型…';
+        this.modelOptions.replaceChildren();
+        this.effortPicker.hidden = true;
+        try {
+            const response = await this.authFetch('/api/chat/models', {cache: 'no-store'});
+            if (!response.ok) throw new Error('模型目录加载失败');
+            const result = await response.json();
+            if (version !== this.authVersion) return;
+            this.generationCatalog = result.models;
+            this.modelPickerStatus.hidden = true;
+            this.renderModelPicker();
+        } catch {
+            if (version === this.authVersion) this.modelPickerStatus.textContent = '加载失败，重新打开可重试';
+        }
     }
 
-    // 更新UI
+    renderModelPicker() {
+        const current = this.generationSelection;
+        const models = this.generationCatalog;
+        const selected = models.find(model => model.id === current?.model_id);
+        this.modelOptions.replaceChildren();
+        for (const model of [{id: null, name: '自动', available: true}, ...models]) {
+            const active = model.id === (current?.model_id ?? null);
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'model-option';
+            button.setAttribute('aria-pressed', String(active));
+            button.disabled = !model.available;
+            const label = document.createElement('span');
+            label.textContent = model.name;
+            const note = document.createElement('small');
+            note.textContent = active ? '✓' : !model.available ? '未配置' : model.id === null ? '按任务选择' : '';
+            button.append(label, note);
+            button.addEventListener('click', () => {
+                this.generationSelection = model.id === null ? null : {
+                    model_id: model.id,
+                    reasoning_effort: active ? current.reasoning_effort : model.default_effort,
+                };
+                this.updateModelLabel();
+                this.renderModelPicker();
+                this.modelOptions.querySelector('[aria-pressed="true"]')?.focus();
+            });
+            this.modelOptions.appendChild(button);
+        }
+
+        this.effortPicker.hidden = !selected;
+        this.effortOptions.replaceChildren();
+        for (const effort of selected?.efforts ?? []) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'effort-option';
+            button.textContent = effort.name;
+            button.setAttribute('aria-pressed', String(effort.id === current.reasoning_effort));
+            button.addEventListener('click', () => {
+                this.generationSelection = {...current, reasoning_effort: effort.id};
+                this.updateModelLabel();
+                this.closeModelPicker();
+                this.modelSelectorBtn.focus();
+            });
+            this.effortOptions.appendChild(button);
+        }
+    }
+
+    updateModelLabel() {
+        if (!this.selectedModelName) return;
+        const current = this.generationSelection;
+        const selected = this.generationCatalog?.find(model => model.id === current?.model_id);
+        const effort = selected?.efforts.find(option => option.id === current.reasoning_effort);
+        const label = effort ? selected.name + ' · ' + effort.name : selected?.name ?? '自动';
+        this.selectedModelName.textContent = selected?.name ?? '自动';
+        this.selectedEffortText.textContent = effort ? ' · ' + effort.name : '';
+        this.selectedEffortText.hidden = !effort;
+        this.modelSelectorBtn.title = label;
+        this.modelSelectorBtn.setAttribute('aria-label', '选择知识问答与排障的模型和思考强度，当前' + label);
+    }
+
     updateUI() {
-        // 更新模式选择器显示
-        if (this.currentModeText) {
-            const modeNames = {
-                'quick': '快速直出',
-                'stream': '流式推演'
-            };
-            this.currentModeText.textContent = modeNames[this.currentMode] || '流式推演';
-        }
+        if (this.modelSelectorBtn) this.modelSelectorBtn.disabled = this.isStreaming;
+        if (this.isStreaming) this.closeModelPicker();
+        if (this.messageInput) this.messageInput.disabled = this.isStreaming;
+        this.updateComposer();
+    }
 
-        // 更新下拉菜单选中状态
-        const dropdownItems = document.querySelectorAll('.dropdown-item');
-        dropdownItems.forEach(item => {
-            const mode = item.getAttribute('data-mode');
-            if (mode === this.currentMode) {
-                item.classList.add('active');
-            } else {
-                item.classList.remove('active');
-            }
-        });
-
-        // 更新发送按钮状态
-        if (this.sendButton) {
-            this.sendButton.disabled = this.isStreaming;
-        }
-
-        // 更新输入框状态
-        if (this.messageInput) {
-            this.messageInput.disabled = this.isStreaming;
-            this.messageInput.placeholder = '输入告警信息、报错日志、K8s 命令或运维排障问题 (Enter 发送)...';
-        }
+    updateComposer() {
+        const input = this.messageInput;
+        if (!input) return;
+        input.style.height = '0px';
+        input.style.height = input.value ? `${input.scrollHeight}px` : '';
+        if (this.sendButton) this.sendButton.disabled = this.isStreaming || !input.value.trim();
     }
 
     // 生成随机会话ID
@@ -1183,11 +1308,7 @@ class OnCallAegntApp {
         this.updateUI();
 
         try {
-            if (this.currentMode === 'quick') {
-                await this.sendQuickMessage(message);
-            } else if (this.currentMode === 'stream') {
-                await this.sendStreamMessage(message);
-            }
+            await this.sendStreamMessage(message);
         } catch (error) {
             console.error('发送消息失败:', error);
             if (this.currentUser) this.addMessage('assistant', '抱歉，发送消息时出现错误：' + error.message);
@@ -1204,69 +1325,6 @@ class OnCallAegntApp {
     }
 
     // 发送快速消息（普通对话）
-    async sendQuickMessage(message) {
-        // 添加等待提示消息
-        const loadingMessage = this.addLoadingMessage('正在思考...');
-
-        try {
-            const response = await this.authFetch(`${this.apiBaseUrl}/chat`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    Id: this.sessionId,
-                    Question: message
-                })
-            });
-
-            const data = await response.json();
-            if (!response.ok) {
-                throw new Error(data.data?.errorMessage || data.detail || data.message || `HTTP错误: ${response.status}`);
-            }
-
-            // 移除等待提示消息
-            if (loadingMessage && loadingMessage.parentNode) {
-                loadingMessage.parentNode.removeChild(loadingMessage);
-            }
-
-            // 统一响应格式：检查 data.code 或 data.message 判断请求是否成功
-            if (data.code === 200 || data.message === 'success') {
-                // data.data 是 ChatResponse 对象
-                const chatResponse = data.data;
-
-                if (chatResponse && chatResponse.success) {
-                    // 成功：添加实际响应消息（即使 answer 为空也显示）
-                    const answer = chatResponse.answer || '（无回复内容）';
-                    const msgElement = this.addMessage('assistant', answer);
-                    this.renderMemoryBadge(msgElement, chatResponse.memory);
-                    this.notifyMemoryJob(chatResponse.memory_job_id);
-
-                    const routeTrace = chatResponse.route ? [{type: 'route', data: chatResponse.route}] : [];
-                    this.renderExecutionTrace(msgElement, chatResponse.execution_trace ?? routeTrace);
-                } else if (chatResponse && chatResponse.errorMessage) {
-                    // 业务错误
-                    throw new Error(chatResponse.errorMessage);
-                } else {
-                    // 兜底：尝试显示任何可用内容
-                    const fallbackAnswer = chatResponse?.answer || chatResponse?.errorMessage || '服务返回了空内容';
-                    this.addMessage('assistant', fallbackAnswer);
-                }
-                // 刷新侧边栏持久化历史
-                this.loadChatHistories();
-            } else {
-                // HTTP 成功但业务失败
-                throw new Error(data.data?.errorMessage || data.message || '请求失败');
-            }
-        } catch (error) {
-            // 出错时也要移除等待提示消息
-            if (loadingMessage && loadingMessage.parentNode) {
-                loadingMessage.parentNode.removeChild(loadingMessage);
-            }
-            throw error;
-        }
-    }
-
     // 发送流式消息
     async sendStreamMessage(message) {
         try {
@@ -1277,12 +1335,14 @@ class OnCallAegntApp {
                 },
                 body: JSON.stringify({
                     Id: this.sessionId,
-                    Question: message
+                    Question: message,
+                    ...this.generationSelection,
                 })
             });
 
             if (!response.ok) {
-                throw new Error(`HTTP错误: ${response.status}`);
+                const problem = await response.json().catch(() => ({}));
+                throw new Error(typeof problem.detail === 'string' ? problem.detail : 'HTTP错误: ' + response.status);
             }
 
             // 创建助手消息元素
@@ -1374,12 +1434,13 @@ class OnCallAegntApp {
                                             this.completeThoughtAccordion(thoughtContainer, thoughtStepCount, streamStartTime);
                                         }
                                         this.handleStreamComplete(assistantMessageElement, fullResponse);
+                                        this.renderAIOpsVerdict(assistantMessageElement, sseMessage.data?.diagnosis?.verdict);
                                         return;
                                     }
                                     // 6. 异常事件
                                     else if (sseMessage.type === 'error') {
                                         if (thoughtContainer) {
-                                            this.addThoughtStep(thoughtContainer, 'badge-tool', '❌ 异常中断', String(sseMessage.data));
+                                            this.addThoughtStep(thoughtContainer, 'badge-tool', '❌ 异常中断', this.escapeHtml(sseMessage.data || '未知错误'));
                                             this.updateThoughtSummary(thoughtContainer, '执行异常中断', true);
                                         }
                                         if (assistantMessageElement) {
@@ -1389,6 +1450,7 @@ class OnCallAegntApp {
                                             const message = partial ? `${partial}\n\n**运行中断：** ${reason}` : `错误：${reason}`;
                                             messageContent.innerHTML = this.renderMarkdown(message);
                                         }
+                                        this.renderAIOpsVerdict(assistantMessageElement, sseMessage.diagnosis?.verdict);
                                         return;
                                     }
                                 } else {
@@ -1449,7 +1511,7 @@ class OnCallAegntApp {
             <summary class="agent-thought-summary">
                 <div class="summary-left">
                     <span class="thought-spinner"></span>
-                    <span class="summary-title">任务主管决策中...</span>
+                    <span class="summary-title">开始处理</span>
                 </div>
                 <svg class="summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="9 18 15 12 9 6"></polyline>
@@ -1502,6 +1564,74 @@ class OnCallAegntApp {
         wrapper.prepend(row);
     }
 
+    renderToolActivity(container, event) {
+        const steps = container?.querySelector('.agent-thought-steps');
+        if (!steps) return 0;
+        const id = event.tool_call_id;
+        const calls = container.activityCalls ??= new Map();
+        let activity = id ? calls.get(id) : null;
+        const isNew = !activity;
+        const node = (tag, style, text = '') => {
+            const element = document.createElement(tag);
+            element.className = style;
+            element.textContent = text;
+            return element;
+        };
+        if (isNew) {
+            let group = steps.lastElementChild;
+            if (!group?.classList.contains('activity-tool-group')) {
+                group = node('details', 'activity-tool-group');
+                const summary = node('summary', 'activity-tool-group-summary');
+                summary.append(node('span', 'activity-terminal-icon', '›_'), node('span', 'activity-tool-count'));
+                group.append(summary, node('div', 'activity-tool-list'));
+                steps.appendChild(group);
+            }
+            const list = group.querySelector('.activity-tool-list');
+            const details = node('details', 'activity-tool');
+            const summary = node('summary', 'activity-tool-summary');
+            const title = node('code', 'activity-tool-title');
+            const status = node('span', 'activity-tool-status');
+            const body = node('div', 'activity-tool-body');
+            summary.append(title, status);
+            details.append(summary, body);
+            list.appendChild(details);
+            group.querySelector('.activity-tool-count').textContent = '工具调用 · ' + list.childElementCount + ' 次';
+            activity = {details, title, status, body, data: Object.create(null)};
+            if (id) calls.set(id, activity);
+        }
+
+        for (const [key, value] of Object.entries(event)) {
+            if (value !== undefined && value !== null && value !== '') activity.data[key] = value;
+        }
+        const data = activity.data;
+        const elapsed = Number.isFinite(data.duration_ms) ? ' · ' + data.duration_ms + ' ms' : '';
+        const name = data.tool || data.current_step || '工具调用';
+        const running = data.type === 'tool_start' || data.status === '调用中';
+        activity.title.textContent = data.command_preview || name;
+        activity.title.title = activity.title.textContent;
+        activity.details.dataset.state = data.blocked_code ? 'blocked' : data.is_error ? 'error' : running ? 'running' : 'done';
+        activity.status.textContent = (data.blocked_code ? '已拦截' : data.is_error ? '失败' : running ? '执行中' : '完成') + elapsed;
+        activity.body.replaceChildren();
+        if (data.blocked_code || data.offloaded_artifact || data.evidence_id) {
+            const metadata = node('div', 'activity-tool-metadata');
+            if (data.blocked_code) metadata.appendChild(node('span', 'step-badge badge-harness-blocked', data.blocked_code));
+            if (data.offloaded_artifact) metadata.appendChild(node('span', 'step-badge badge-step', '大日志已落盘 · ' + data.offloaded_artifact));
+            if (data.evidence_id) metadata.appendChild(node('span', 'activity-evidence', '证据 ' + data.evidence_id));
+            activity.body.appendChild(metadata);
+        }
+        const addPreview = (label, preview) => {
+            if (!preview) return;
+            const pane = node('div', 'activity-tool-preview');
+            pane.append(node('div', 'activity-preview-label', label), node('pre', 'activity-preview-output', String(preview)));
+            activity.body.appendChild(pane);
+        };
+        if (data.command_preview) addPreview('工具 / 命令', name + '\n' + data.command_preview);
+        else addPreview('调用参数', data.args_preview || data.query);
+        addPreview(data.blocked_code ? '拦截原因' : '返回预览', data.result_preview || data.reason || data.details
+            || (running ? '等待工具返回…' : '此调用没有可展示的返回预览。'));
+        return isNew ? 1 : 0;
+    }
+
     addThoughtStep(container, badgeClass, badgeLabel, stepText, latencyText = '') {
         if (!container) return;
         const stepsList = container.querySelector('.agent-thought-steps');
@@ -1516,8 +1646,6 @@ class OnCallAegntApp {
         `;
         stepsList.appendChild(stepItem);
 
-        // 自动平滑滚动到最新步骤
-        stepsList.scrollTop = stepsList.scrollHeight;
     }
 
     renderExecutionTrace(message, events) {
@@ -1533,25 +1661,29 @@ class OnCallAegntApp {
         switch (event.type) {
             case 'route': {
                 const sources = {
-                    rule_fast_pass: '规则快速放行', semantic_router: '语义向量聚类',
-                    llm_supervisor: 'Supervisor LLM 结构化仲裁',
+                    rule_fast_pass: '规则快判', semantic_router: '语义向量匹配',
+                    llm_supervisor: 'LLM 仲裁',
                 };
                 const intents = {
-                    knowledge_qa: 'ReAct 知识与工具智能体', aiops_diagnosis: 'AIOps 线上排障工作流',
-                    general_chat: '通用轻量闲聊',
+                    knowledge_qa: '知识问答', aiops_diagnosis: 'Pi 排障',
+                    general_chat: '轻量对话',
                 };
                 const source = sources[data.source] || '意图判定';
                 const intent = intents[data.intent] || '业务链路';
                 const reason = data.reason ? ` · ${this.escapeHtml(data.reason)}` : '';
                 const latency = Number.isFinite(data.latency_ms) ? `${data.latency_ms}ms` : '';
-                this.addThoughtStep(container, 'badge-route', '🎯 任务路由',
+                this.addThoughtStep(container, 'badge-route', '任务路由',
                     `<strong>${source}</strong> → 分流至【${intent}】<span style="color:#64748b;">${reason}</span>`, latency);
-                this.updateThoughtSummary(container, `任务主管已决策 → 正在执行 ${intent}...`);
+                this.updateThoughtSummary(container, `正在处理 · ${intent}...`);
                 break;
             }
             case 'aiops_progress':
                 return this.renderAIOpsProgress(container, data);
             case 'tool_call': {
+                if (data.tool_call_id || data.args_preview || data.result_preview) {
+                    this.updateThoughtSummary(container, data.status === '调用中' ? '正在调用工具…' : '正在整理工具结果…');
+                    return this.renderToolActivity(container, data);
+                }
                 const tool = data.tool || 'system_tool';
                 const status = data.status || '执行中';
                 const query = data.query ? ` · <code>${this.escapeHtml(data.query)}</code>` : '';
@@ -1577,7 +1709,7 @@ class OnCallAegntApp {
                 break;
             }
             case 'search_results': {
-                const count = data.count ? `已召回 ${data.count} 条相关内部文档分片` : '父子文档切片与 SOP 召回完成';
+                const count = Number.isFinite(data.count) && data.count ? `已召回 ${data.count} 条相关内部文档分片` : '父子文档切片与 SOP 召回完成';
                 const docs = Array.isArray(data.docs) && data.docs.length > 0
                     ? `<div style="margin-top:4px; font-size:12px; color:#475569;">${data.docs.map(d => `• <code>${this.escapeHtml(d)}</code>`).join('<br>')}</div>`
                     : '';
@@ -1612,9 +1744,36 @@ class OnCallAegntApp {
             this.updateThoughtSummary(container, `排障计划已制定 · ${event.plan.length} 项`);
             return 1;
         }
+        if (event.type === 'tool_start' || (event.type === 'step_complete' && (
+            event.tool_call_id || event.args_preview || event.result_preview
+        ))) {
+            this.updateThoughtSummary(container, event.type === 'tool_start' ? '正在调用工具…' : '正在核对取证结果…');
+            return this.renderToolActivity(container, event);
+        }
+        if (event.type === 'status' && event.stage === 'assistant_progress') {
+            this.addThoughtStep(container, 'badge-step', '排障进展', this.escapeHtml(event.message || '继续核对证据'));
+            return 1;
+        }
         if (event.type === 'step_complete') {
-            this.addThoughtStep(container, 'badge-done', '步骤结束', this.escapeHtml(event.current_step));
-            this.updateThoughtSummary(container, `排障执行中 · 剩余 ${event.remaining_steps} 项`);
+            const badges = [
+                event.blocked_code ? `<span class="step-badge badge-harness-blocked">已拦截: ${this.escapeHtml(event.blocked_code)}</span>` : '',
+                event.offloaded_artifact ? `<span class="step-badge badge-step">大日志已落盘: ${this.escapeHtml(event.offloaded_artifact)}</span>` : '',
+            ].filter(Boolean).join(' ');
+            const step = this.escapeHtml(event.current_step || event.message || '步骤完成');
+            this.addThoughtStep(container, 'badge-done', '步骤结束', badges ? `${step} <span class="harness-badges">${badges}</span>` : step);
+            const remaining = Number.isFinite(event.remaining_steps) ? ` · 剩余 ${event.remaining_steps} 项` : '';
+            this.updateThoughtSummary(container, `排障执行中${remaining}`);
+            return 1;
+        }
+        if (event.type === 'status' && event.stage === 'harness_blocked') {
+            const reason = event.blocked?.reason || event.message || '调用违反只读排障规则';
+            if (event.blocked?.tool_call_id) {
+                return this.renderToolActivity(container, {
+                    tool_call_id: event.blocked.tool_call_id, current_step: event.blocked.tool_name,
+                    blocked_code: event.blocked.code, reason,
+                });
+            }
+            this.addThoughtStep(container, 'badge-harness-blocked', '安全拦截', this.escapeHtml(reason));
             return 1;
         }
         if (event.type === 'status' && event.stage === 'replanner') {
@@ -1623,23 +1782,57 @@ class OnCallAegntApp {
         return 0;
     }
 
+    renderAIOpsVerdict(message, verdict) {
+        if (!verdict || !message) return;
+        const levels = new Map([
+            ['confirmed', ['badge-done', '已确认']],
+            ['suspected', ['badge-tool', '疑似']],
+            ['insufficient_evidence', ['badge-harness-insufficient', '证据不足']],
+        ]);
+        const tags = [];
+        const level = levels.get(verdict.level);
+        if (level) tags.push(level);
+        if (Array.isArray(verdict.data_source_modes) && verdict.data_source_modes.includes('mock_demo')) {
+            tags.push(['badge-harness-demo', '演示模拟数据']);
+        }
+        if (!tags.length) return;
+        const wrapper = message.querySelector('.message-content-wrapper');
+        const content = wrapper?.querySelector('.message-content');
+        if (!content) return;
+        wrapper.querySelector('.aiops-verdict-badges')?.remove();
+        const row = document.createElement('div');
+        row.className = 'harness-badges aiops-verdict-badges';
+        for (const [style, label] of tags) {
+            const badge = document.createElement('span');
+            badge.className = `step-badge ${style}`;
+            badge.textContent = label;
+            row.appendChild(badge);
+        }
+        wrapper.insertBefore(row, content);
+    }
+
     updateThoughtSummary(container, titleText, isDone = false) {
         if (!container) return;
         const titleEl = container.querySelector('.summary-title');
         if (titleEl) titleEl.textContent = titleText;
         const spinner = container.querySelector('.thought-spinner');
-        if (isDone && spinner) {
-            spinner.remove();
+        if (isDone && spinner) spinner.remove();
+        if (isDone && container.activityCalls) {
+            for (const activity of container.activityCalls.values()) {
+                if (activity.details.dataset.state === 'running') {
+                    activity.details.dataset.state = 'error';
+                    activity.status.textContent = '未完成';
+                }
+            }
         }
     }
 
     completeThoughtAccordion(container, totalSteps, startTime) {
         if (!container) return;
         const duration = startTime ? ` · 耗时 ${((Date.now() - startTime) / 1000).toFixed(1)}s` : '';
-        const title = `✅ 分析与排障完成 (${totalSteps} 条记录${duration} · 点击展开执行明细)`;
+        const title = `执行过程（${totalSteps} 项${duration}）`;
         this.updateThoughtSummary(container, title, true);
-        // 核心：任务完成后自动折叠，保持主界面清爽
-        container.removeAttribute('open');
+        if (!container.querySelector('.activity-tool[open], .activity-tool-group[open]')) container.removeAttribute('open');
     }
 
     // 添加消息到聊天界面
@@ -1694,12 +1887,7 @@ class OnCallAegntApp {
         if (this.chatMessages) {
             this.chatMessages.appendChild(messageDiv);
 
-            // 如果是第一条消息，移除居中样式并添加动画
-            if (isFirstMessage && this.chatContainer) {
-                this.chatContainer.classList.remove('centered');
-                // 添加动画类
-                this.chatContainer.style.transition = 'all 0.5s ease';
-            }
+            if (isFirstMessage) this.chatContainer?.classList.remove('centered');
 
             this.scrollToBottom();
         }
@@ -1751,12 +1939,7 @@ class OnCallAegntApp {
         if (this.chatMessages) {
             this.chatMessages.appendChild(messageDiv);
 
-            // 如果是第一条消息，移除居中样式
-            const isFirstMessage = this.chatMessages.querySelectorAll('.message').length === 1;
-            if (isFirstMessage && this.chatContainer) {
-                this.chatContainer.classList.remove('centered');
-                this.chatContainer.style.transition = 'all 0.5s ease';
-            }
+            this.chatContainer?.classList.remove('centered');
 
             this.scrollToBottom();
         }
@@ -1778,8 +1961,8 @@ class OnCallAegntApp {
 
     // 滚动到底部
     scrollToBottom() {
-        if (this.chatMessages) {
-            this.chatMessages.scrollTop = this.chatMessages.scrollHeight;
+        if (this.chatViewport) {
+            this.chatViewport.scrollTop = this.chatViewport.scrollHeight;
         }
     }
 
@@ -1850,6 +2033,197 @@ class OnCallAegntApp {
 
     openKnowledgeDialog() {
         if (!this.knowledgeDialog.open) this.knowledgeDialog.showModal();
+    }
+
+    openWebhookEventsDialog() {
+        if (this.webhookEventsDialog && !this.webhookEventsDialog.open) {
+            this.webhookEventsDialog.showModal();
+        }
+        this.loadWebhookEvents();
+    }
+
+    formatWebhookTime(isoString) {
+        if (!isoString || typeof isoString !== 'string') return '-';
+        const date = new Date(isoString);
+        if (Number.isNaN(date.getTime())) return isoString;
+        const pad = n => String(n).padStart(2, '0');
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+    }
+
+    async loadWebhookEvents() {
+        if (!this.currentUser) return;
+        const requestId = (this.webhookEventsRequest || 0) + 1;
+        this.webhookEventsRequest = requestId;
+        const authVersion = this.authVersion;
+        if (this.refreshWebhookEventsBtn) this.refreshWebhookEventsBtn.disabled = true;
+        if (this.webhookEventsStatus) {
+            this.webhookEventsStatus.dataset.state = 'running';
+            this.webhookEventsStatus.textContent = '正在加载 Webhook 告警记录...';
+        }
+        try {
+            const fetchOptions = { cache: 'no-store' };
+            if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+                fetchOptions.signal = AbortSignal.timeout(8000);
+            }
+            const response = await this.authFetch(`${this.apiBaseUrl}/webhooks/events`, fetchOptions);
+            const payload = await response.json();
+            if (requestId !== this.webhookEventsRequest || authVersion !== this.authVersion) return;
+            if (!response.ok || !Array.isArray(payload?.data?.events)) {
+                throw new Error(payload?.detail || '获取 Webhook 告警记录失败');
+            }
+            const events = payload.data.events;
+            this.renderWebhookEvents(events);
+            if (this.webhookEventsStatus) {
+                this.webhookEventsStatus.dataset.state = 'success';
+                this.webhookEventsStatus.textContent = `已加载最近 ${events.length} 条自动排障记录`;
+            }
+        } catch (error) {
+            if (requestId !== this.webhookEventsRequest || authVersion !== this.authVersion) return;
+            if (error?.message === '登录身份已变化') return;
+            if (this.webhookEventsStatus) {
+                this.webhookEventsStatus.dataset.state = 'error';
+                this.webhookEventsStatus.textContent = error?.message || '无法加载 Webhook 告警记录';
+            }
+        } finally {
+            if (requestId === this.webhookEventsRequest && this.refreshWebhookEventsBtn) {
+                this.refreshWebhookEventsBtn.disabled = false;
+            }
+        }
+    }
+
+    renderWebhookEvents(events) {
+        const list = this.webhookEventsList;
+        if (!list) return;
+        if (typeof list.replaceChildren === 'function') list.replaceChildren();
+        else if (Array.isArray(list.children)) list.children.length = 0;
+
+        if (!Array.isArray(events) || events.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'webhook-empty-state';
+            const title = document.createElement('strong');
+            title.textContent = '暂无 Webhook 自动排障记录';
+            const desc = document.createElement('p');
+            desc.textContent = '当 Alertmanager 告警或值班群 @bot 回调触发 /api/webhooks/alert 或 /api/webhooks/im 后，系统会自动拉起 Pi 沙盒排障并在此展示审计记录。';
+            empty.appendChild(title);
+            empty.appendChild(desc);
+            list.appendChild(empty);
+            return;
+        }
+
+        const sourceLabels = { alertmanager: 'Alertmanager', im: '群 @bot', cloud: '云告警' };
+        const statusMeta = {
+            queued: { text: '排队中', cls: 'webhook-status-queued' },
+            running: { text: '排障中', cls: 'webhook-status-running' },
+            completed: { text: '已完成', cls: 'webhook-status-completed' },
+            failed: { text: '失败', cls: 'webhook-status-failed' },
+        };
+        const verdictMeta = {
+            confirmed: { text: '已确认', cls: 'badge-done' },
+            suspected: { text: '疑似', cls: 'badge-tool' },
+            insufficient_evidence: { text: '证据不足', cls: 'badge-harness-insufficient' },
+        };
+        const notifyLabels = {
+            sent: '已推送',
+            pending: '待发送',
+            failed: '推送失败',
+            skipped_unconfigured: '未配置通知',
+            interrupted: '已中止',
+        };
+
+        for (const ev of events) {
+            const card = document.createElement('article');
+            card.className = 'webhook-event-card';
+
+            const head = document.createElement('div');
+            head.className = 'webhook-event-head';
+
+            const titleGroup = document.createElement('div');
+            titleGroup.className = 'webhook-event-title-group';
+
+            const sourceTag = document.createElement('span');
+            sourceTag.className = 'webhook-source-tag';
+            sourceTag.textContent = sourceLabels[ev?.source] || String(ev?.source || 'unknown');
+            titleGroup.appendChild(sourceTag);
+
+            const alertName = document.createElement('strong');
+            alertName.className = 'webhook-alert-name';
+            alertName.textContent = String(ev?.alert_name || '未命名告警');
+            titleGroup.appendChild(alertName);
+
+            if (ev?.service_name) {
+                const serviceTag = document.createElement('code');
+                serviceTag.className = 'webhook-service-tag';
+                serviceTag.textContent = String(ev.service_name);
+                titleGroup.appendChild(serviceTag);
+            }
+
+            if (ev?.severity) {
+                const severityTag = document.createElement('span');
+                severityTag.className = 'webhook-severity-tag';
+                severityTag.textContent = String(ev.severity);
+                titleGroup.appendChild(severityTag);
+            }
+
+            const badges = document.createElement('div');
+            badges.className = 'webhook-event-badges';
+
+            const st = statusMeta[ev?.status] || { text: String(ev?.status || '未知'), cls: 'webhook-status-queued' };
+            const statusBadge = document.createElement('span');
+            statusBadge.className = `webhook-status-badge ${st.cls}`;
+            statusBadge.textContent = st.text;
+            badges.appendChild(statusBadge);
+
+            if (ev?.verdict_level && verdictMeta[ev.verdict_level]) {
+                const vm = verdictMeta[ev.verdict_level];
+                const verdictBadge = document.createElement('span');
+                verdictBadge.className = `step-badge ${vm.cls}`;
+                verdictBadge.textContent = vm.text;
+                badges.appendChild(verdictBadge);
+            }
+
+            head.appendChild(titleGroup);
+            head.appendChild(badges);
+            card.appendChild(head);
+
+            const meta = document.createElement('div');
+            meta.className = 'webhook-event-meta';
+            const metaItems = [
+                ['事件 ID', ev?.event_id ? String(ev.event_id) : '-'],
+                ['关联会话', ev?.session_id ? String(ev.session_id) : '-'],
+                ['通知状态', notifyLabels[ev?.notify_status] || String(ev?.notify_status || '-')],
+                ['触发时间', this.formatWebhookTime(ev?.created_at)],
+            ];
+            for (const [label, value] of metaItems) {
+                const item = document.createElement('span');
+                item.className = 'webhook-meta-item';
+                const labelEl = document.createElement('span');
+                labelEl.className = 'webhook-meta-label';
+                labelEl.textContent = `${label}：`;
+                const valEl = document.createElement('span');
+                valEl.className = 'webhook-meta-value';
+                valEl.textContent = value;
+                item.appendChild(labelEl);
+                item.appendChild(valEl);
+                meta.appendChild(item);
+            }
+            card.appendChild(meta);
+
+            if (ev?.report_preview) {
+                const preview = document.createElement('p');
+                preview.className = 'webhook-report-preview';
+                preview.textContent = String(ev.report_preview);
+                card.appendChild(preview);
+            }
+
+            if (ev?.error_message) {
+                const err = document.createElement('p');
+                err.className = 'webhook-event-error';
+                err.textContent = `异常：${String(ev.error_message)}`;
+                card.appendChild(err);
+            }
+
+            list.appendChild(card);
+        }
     }
 
     // 上传与重建共用任务状态，不占用聊天的流式状态。
@@ -2035,211 +2409,96 @@ class OnCallAegntApp {
 
     // 发送智能运维请求（SSE 流式模式）
     async sendAIOpsRequest(loadingMessageElement) {
-        try {
-            const response = await this.authFetch(`${this.apiBaseUrl}/aiops`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    session_id: this.sessionId
-                })
-            });
+        const response = await this.authFetch(`${this.apiBaseUrl}/aiops`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({session_id: this.sessionId}),
+        });
+        if (!response.ok) throw new Error(`HTTP错误: ${response.status}`);
 
-            if (!response.ok) {
-                throw new Error(`HTTP错误: ${response.status}`);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let report = '';
+        let timeline;
+        let steps = 0;
+        const started = Date.now();
+
+        const finish = (text, verdict, failed = false) => {
+            if (failed) this.updateThoughtSummary(timeline, '排障运行中断', true);
+            else this.completeThoughtAccordion(timeline, steps, started);
+            const message = this.updateAIOpsMessage(loadingMessageElement, text, [], !failed);
+            this.renderAIOpsVerdict(message || loadingMessageElement, verdict);
+        };
+        const displayProgress = event => {
+            timeline ??= this.createThoughtContainer(loadingMessageElement);
+            steps += this.renderAIOpsProgress(timeline, event);
+        };
+        const handle = event => {
+            if (!event || typeof event.type !== 'string') return false;
+            if (event.type === 'tool_start' || event.type === 'step_complete' || (event.type === 'status' && ['harness_blocked', 'assistant_progress'].includes(event.stage))
+                || (event.type === 'plan' && Array.isArray(event.plan))) {
+                displayProgress(event);
+            } else if (event.type === 'memory_recall') {
+                this.renderMemoryBadge(loadingMessageElement, event.data);
+            } else if (event.type === 'error') {
+                const reason = event.data || event.message || '未知错误';
+                const partial = event.diagnosis?.report;
+                if (!partial && !event.diagnosis?.verdict) throw new Error(`智能运维分析失败：${reason}`);
+                finish([partial, `**运行中断：** ${reason}`].filter(Boolean).join('\n\n'), event.diagnosis?.verdict, true);
+                return true;
+            } else if (event.type === 'complete' || event.type === 'done') {
+                this.notifyMemoryJob(event.memory_job_id || event.data?.memory_job_id);
+                finish(event.diagnosis?.report || event.response || event.data?.answer || report,
+                    event.diagnosis?.verdict ?? event.data?.diagnosis?.verdict ?? event.verdict);
+                return true;
+            } else {
+                if (event.type === 'report') report = event.report || report;
+                else if (event.type === 'content') report += event.data || '';
+                else if (event.type === 'status' || event.type === 'plan') report += `\n${event.message || ''}\n`;
+                else return false;
+                this.updateAIOpsStreamContent(loadingMessageElement, report);
             }
+            return false;
+        };
 
-            let fullResponse = '';
-
-            // 处理 SSE 流式响应
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let currentEvent = 'message'; // 默认事件类型为 message
-
-            try {
-                while (true) {
-                    const { done, value } = await reader.read();
-
-                    if (done) {
-                        // 流结束，更新最终内容
-                        if (fullResponse) {
-                            console.log('AI Ops 流结束，更新最终内容，长度:', fullResponse.length);
-                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                        }
-                        break;
+        try {
+            while (true) {
+                const {done, value} = await reader.read();
+                buffer += done ? decoder.decode() : decoder.decode(value, {stream: true});
+                const lines = buffer.split('\n');
+                buffer = done ? '' : lines.pop();
+                for (const line of lines) {
+                    if (!line.startsWith('data:')) continue;
+                    const data = line.slice(5).trim();
+                    if (data === '[DONE]') {
+                        finish(report);
+                        return;
                     }
-
-                    // 解码数据并添加到缓冲区
-                    buffer += decoder.decode(value, { stream: true });
-
-                    // 按行分割处理
-                    const lines = buffer.split('\n');
-                    // 保留最后一行（可能不完整）
-                    buffer = lines.pop() || '';
-
-                    for (const line of lines) {
-                        if (line.trim() === '') continue;
-
-
-                        // 解析 SSE 格式
-                        if (line.startsWith('id:')) {
+                    let events;
+                    try {
+                        events = [JSON.parse(data)];
+                    } catch {
+                        // Older servers can concatenate simple SSE payloads on one line.
+                        const legacy = data.match(/\{"type"\s*:\s*"[^"]+"\s*,\s*"data"\s*:\s*(?:"(?:[^"\\]|\\.)*"|null)\}/g);
+                        if (!legacy) {
+                            report += data;
+                            this.updateAIOpsStreamContent(loadingMessageElement, report);
                             continue;
-                        } else if (line.startsWith('event:')) {
-                            currentEvent = line.substring(6).trim();
-                            console.log('[AI Ops SSE] 事件类型:', currentEvent);
-                            continue;
-                        } else if (line.startsWith('data:')) {
-                            const rawData = line.substring(5).trim();
-
-                            // 解析可能包含多个JSON对象的数据
-                            const processJsonMessages = (data) => {
-                                const jsonPattern = /\{"type"\s*:\s*"[^"]+"\s*,\s*"data"\s*:\s*(?:"[^"]*"|null)\}/g;
-                                const matches = data.match(jsonPattern);
-
-                                if (matches && matches.length > 0) {
-                                    console.log('[AI Ops SSE] 匹配到', matches.length, '个JSON对象');
-                                    for (const jsonStr of matches) {
-                                        try {
-                                            const sseMessage = JSON.parse(jsonStr);
-                                            if (sseMessage.type === 'content') {
-                                                fullResponse += sseMessage.data || '';
-                                            } else if (sseMessage.type === 'plan') {
-                                                // 处理计划创建事件
-                                                const planText = `\n\n## 📋 执行计划\n${sseMessage.message}\n\n`;
-                                                fullResponse += planText;
-                                            } else if (sseMessage.type === 'step_complete') {
-                                                // 处理步骤完成事件
-                                                const stepText = `\n✅ ${sseMessage.message}\n`;
-                                                fullResponse += stepText;
-                                            } else if (sseMessage.type === 'status') {
-                                                // 处理状态更新事件
-                                                const statusText = `\n⏳ ${sseMessage.message}\n`;
-                                                fullResponse += statusText;
-                                            } else if (sseMessage.type === 'report') {
-                                                // 处理最终报告事件 - 流式输出
-                                                console.log('AI Ops 最终报告生成');
-                                                const reportText = `\n\n## 🎯 诊断报告\n\n${sseMessage.report || ''}\n`;
-                                                fullResponse += reportText;
-                                            } else if (sseMessage.type === 'complete') {
-                                                // 处理完成事件
-                                                console.log('AI Ops 诊断完成');
-                                                if (sseMessage.response) {
-                                                    fullResponse += `\n\n${sseMessage.response}`;
-                                                }
-                                                this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                                return true;
-                                            } else if (sseMessage.type === 'done') {
-                                                console.log('AI Ops 流完成，最终内容长度:', fullResponse.length);
-                                                this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                                return true;
-                                            } else if (sseMessage.type === 'error') {
-                                                throw new Error(sseMessage.data || sseMessage.message || '智能运维分析失败');
-                                            }
-                                        } catch (e) {
-                                            if (e.message.includes('智能运维')) throw e;
-                                            console.log('[AI Ops SSE] 单个JSON解析失败:', jsonStr);
-                                        }
-                                    }
-                                    if (loadingMessageElement) {
-                                        this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                    }
-                                    return false;
-                                }
-                                return null;
-                            };
-
-                            const result = processJsonMessages(rawData);
-                            if (result === true) {
-                                return; // 流结束
-                            } else if (result === null) {
-                                // 没有匹配到多个JSON，尝试单个JSON解析
-                                try {
-                                    const sseMessage = JSON.parse(rawData);
-                                    if (sseMessage && sseMessage.type) {
-                                        if (sseMessage.type === 'memory_recall') {
-                                            this.renderMemoryBadge(loadingMessageElement, sseMessage.data);
-                                        } else if (sseMessage.type === 'content') {
-                                            fullResponse += sseMessage.data || '';
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'plan') {
-                                            // 处理计划创建事件
-                                            const planText = `\n\n## 📋 执行计划\n${sseMessage.message}\n\n`;
-                                            fullResponse += planText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'step_complete') {
-                                            // 处理步骤完成事件
-                                            const stepText = `\n✅ ${sseMessage.message}\n`;
-                                            fullResponse += stepText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'status') {
-                                            // 处理状态更新事件
-                                            const statusText = `\n⏳ ${sseMessage.message}\n`;
-                                            fullResponse += statusText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'report') {
-                                            // 处理最终报告事件 - 这是关键！
-                                            console.log('AI Ops 最终报告生成，流式输出中...');
-                                            const reportText = `\n\n## 🎯 诊断报告\n\n${sseMessage.report || ''}\n`;
-                                            fullResponse += reportText;
-                                            if (loadingMessageElement) {
-                                                this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                            }
-                                        } else if (sseMessage.type === 'complete') {
-                                            // 处理完成事件
-                                            console.log('AI Ops 诊断完成，最终内容长度:', fullResponse.length);
-                                            this.notifyMemoryJob(sseMessage.memory_job_id);
-                                            const report = sseMessage.diagnosis?.report || sseMessage.response;
-                                            if (report) fullResponse = report;
-                                            // 使用最终的完整内容更新消息
-                                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                            return;
-                                        } else if (sseMessage.type === 'done') {
-                                            console.log('AI Ops 流完成，最终内容长度:', fullResponse.length);
-                                            this.updateAIOpsMessage(loadingMessageElement, fullResponse, []);
-                                            return;
-                                        } else if (sseMessage.type === 'error') {
-                                            const reason = sseMessage.data || sseMessage.message || '未知错误';
-                                            const partial = sseMessage.diagnosis?.report;
-                                            if (partial) {
-                                                const report = `${partial}\n\n**运行中断：** ${reason}`;
-                                                this.updateAIOpsMessage(loadingMessageElement, report, []);
-                                                return;
-                                            }
-                                            throw new Error(`智能运维分析失败：${reason}`);
-                                        }
-                                    } else {
-                                        fullResponse += rawData;
-                                        if (loadingMessageElement) {
-                                            this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                        }
-                                    }
-                                } catch (e) {
-                                    if (e.message.includes('智能运维')) throw e;
-                                    // 非 JSON 格式，直接追加原始数据
-                                    fullResponse += rawData;
-                                    if (loadingMessageElement) {
-                                        this.updateAIOpsStreamContent(loadingMessageElement, fullResponse);
-                                    }
-                                }
-                            }
                         }
+                        events = legacy.map(item => JSON.parse(item));
+                    }
+                    for (const event of events) {
+                        if (handle(event)) return;
                     }
                 }
-            } finally {
-                reader.releaseLock();
+                if (done) {
+                    if (report) finish(report);
+                    return;
+                }
             }
-        } catch (error) {
-            throw error;
+        } finally {
+            reader.releaseLock();
         }
     }
 
@@ -2265,7 +2524,7 @@ class OnCallAegntApp {
     }
 
     // 更新智能运维消息（带折叠详情）
-    updateAIOpsMessage(messageElement, response, details) {
+    updateAIOpsMessage(messageElement, response, details, saveToHistory = true) {
         console.log('updateAIOpsMessage 被调用');
         console.log('messageElement:', messageElement);
         console.log('response:', response);
@@ -2358,11 +2617,13 @@ class OnCallAegntApp {
         console.log('代码块高亮完成');
 
         // 保存到历史记录
-        this.currentChatHistory.push({
-            type: 'assistant',
-            content: response,
-            timestamp: new Date().toISOString()
-        });
+        if (saveToHistory) {
+            this.currentChatHistory.push({
+                type: 'assistant',
+                content: response,
+                timestamp: new Date().toISOString()
+            });
+        }
 
         this.scrollToBottom();
         return messageElement;

@@ -11,7 +11,7 @@ from app.services import vector_store_manager as module
 
 def fake_store():
     return SimpleNamespace(
-        col=None, client=SimpleNamespace(close=Mock()),
+        col=None, client=SimpleNamespace(close=Mock(), describe_collection=Mock()),
         aclient=SimpleNamespace(close=AsyncMock()),
     )
 
@@ -58,12 +58,34 @@ async def test_async_client_is_closed_on_its_owner_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dimension_as_text", [False, True])
+async def test_existing_collection_uses_milvus_metadata_with_the_minimal_schema_view(monkeypatch, dimension_as_text):
+    store = fake_store()
+    store.col = SimpleNamespace(schema=SimpleNamespace(fields=[SimpleNamespace(name="vector")]))
+    dims = module.config.qwen_embedding_dimensions
+    store.client.describe_collection.return_value = {
+        "fields": [{"name": "vector", "params": {"dim": str(dims) if dimension_as_text else dims}}],
+        "enable_dynamic_field": True,
+    }
+    monkeypatch.setattr(module, "TracedMilvus", Mock(return_value=store))
+    manager = module.VectorStoreManager()
+    try:
+        assert await manager.initialize() is store
+        store.client.describe_collection.assert_called_once_with(
+            module.config.rag_collection_name, timeout=module.config.milvus_timeout / 1000,
+        )
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close_fails", [False, True])
 async def test_invalid_schema_closes_both_clients_and_does_not_publish_store(monkeypatch, close_fails):
     store = fake_store()
-    store.col = SimpleNamespace(schema=SimpleNamespace(
-        fields=[SimpleNamespace(name="vector", params={"dim": -1})], enable_dynamic_field=True
-    ))
+    store.col = SimpleNamespace()
+    store.client.describe_collection.return_value = {
+        "fields": [{"name": "vector", "params": {"dim": -1}}], "enable_dynamic_field": True,
+    }
     if close_fails:
         store.aclient.close.side_effect = RuntimeError("清理失败")
     monkeypatch.setattr(module, "TracedMilvus", Mock(return_value=store))
@@ -74,6 +96,19 @@ async def test_invalid_schema_closes_both_clients_and_does_not_publish_store(mon
     store.client.close.assert_called_once()
     with pytest.raises(RuntimeError, match="尚未初始化"):
         manager.get_vector_store()
+
+
+@pytest.mark.asyncio
+async def test_existing_collection_requires_dynamic_fields(monkeypatch):
+    store = fake_store()
+    store.col = SimpleNamespace()
+    store.client.describe_collection.return_value = {
+        "fields": [{"name": "vector", "params": {"dim": module.config.qwen_embedding_dimensions}}],
+        "enable_dynamic_field": False,
+    }
+    monkeypatch.setattr(module, "TracedMilvus", Mock(return_value=store))
+    with pytest.raises(RuntimeError, match="动态 metadata"):
+        await module.VectorStoreManager().initialize()
 
 
 @pytest.mark.asyncio

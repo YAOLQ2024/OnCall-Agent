@@ -3,7 +3,7 @@
 使用 Pydantic Settings 实现类型安全的配置管理
 """
 
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Literal, Optional
 from pathlib import Path
 import json
 import os
@@ -150,6 +150,13 @@ class Settings(BaseSettings):
     pi_sandboxes_dir: str = "data/sandboxes"
     pi_agent_dir: str = ".pi/agent"
     pi_bin_path: str = ""
+
+    # Automated alert and group-message triage
+    webhook_shared_secret: SecretStr = SecretStr("")
+    webhook_dedup_window_seconds: int = Field(default=300, ge=5, le=86400)
+    webhook_notify_url: str = ""
+    webhook_notify_platform: Literal["feishu", "wecom", "dingtalk", "generic"] = "feishu"
+    webhook_bot_user_id: str = "oncall_bot"
     oncall_require_live_data: bool = False
 
     @property
@@ -168,6 +175,12 @@ class Settings(BaseSettings):
         if target in {"openai-compat", "openai", "universal", ""}:
             base = (self.llm_api_base or self.deepseek_api_base or self.qwen_api_base).strip()
             key = (self.llm_api_key or self.deepseek_api_key).strip()
+            return base, key
+        if target == "oncall-deepseek":
+            base = self.deepseek_api_base.strip()
+            key = self.deepseek_api_key.strip()
+            if not key and urlsplit(base).hostname == urlsplit(self.llm_api_base).hostname == "api.deepseek.com":
+                key = self.llm_api_key.strip()
             return base, key
         if target in {"deepseek", "deepseek-official"}:
             return self.deepseek_api_base.strip(), (self.deepseek_api_key or self.llm_api_key).strip()

@@ -26,6 +26,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     stream=sys.stderr,
 )
+logging.getLogger("mcp").setLevel(logging.WARNING)
 logger = logging.getLogger("Monitor_MCP_Server")
 
 mcp = FastMCP("Monitor")

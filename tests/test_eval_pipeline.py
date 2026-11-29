@@ -446,3 +446,155 @@ def test_require_live_data_fail_closed_and_suspected_metric_eval(monkeypatch: py
         ),
     )
     assert adv_structured["passed"] is True
+
+
+def test_metric_window_cross_midnight_snapshot_and_pyramid_render():
+    from app.agent.pi_harness.diagnosis import render_diagnosis, validate_diagnosis
+
+    # 1. 跨午夜趋势查询（前推 10 分钟基线）含 HH:MM 数据点，且同窗存在 ERROR 日志 -> confirmed
+    cross_midnight = PiRunResult(
+        run_id="r-midnight",
+        provider="openai-compat",
+        model="deepseek-flash",
+        settled=True,
+        status="completed",
+        final_text="ok",
+        tool_traces=[
+            ToolCallTrace(
+                tool_call_id="t1",
+                evidence_id="EV-1",
+                tool_name="mcp__monitor__list_active_alerts",
+                evidence={
+                    "data_source_mode": "mock_demo",
+                    "alerts": [
+                        {
+                            "alert_id": "AL-20261128-002",
+                            "first_triggered_at": "2026-11-28 23:55:54",
+                            "last_triggered_at": "2026-11-29 00:15:54",
+                        }
+                    ],
+                },
+            ),
+            ToolCallTrace(
+                tool_call_id="t2",
+                evidence_id="EV-2",
+                tool_name="mcp__monitor__query_memory_metrics",
+                args={"service_name": "order-worker-service", "start_time": "2026-11-28 23:45:00", "end_time": "2026-11-29 00:16:00"},
+                evidence={
+                    "data_source_mode": "mock_demo",
+                    "service_name": "order-worker-service",
+                    "alert_info": {"triggered": True},
+                    "data_points": [
+                        {"timestamp": "23:45", "value": 62.0},
+                        {"timestamp": "00:05", "value": 82.5},
+                        {"timestamp": "00:15", "value": 93.8},
+                    ],
+                },
+            ),
+            ToolCallTrace(
+                tool_call_id="t3",
+                evidence_id="EV-3",
+                tool_name="mcp__cls__search_log",
+                evidence={
+                    "data_source_mode": "mock_demo",
+                    "logs": [
+                        {"service_name": "order-worker-service", "timestamp": "2026-11-29 00:15:46", "level": "FATAL"}
+                    ],
+                },
+            ),
+            ToolCallTrace(
+                tool_call_id="t4",
+                tool_name="submit_diagnosis",
+                args={
+                    "level": "confirmed",
+                    "alert_id": "AL-20261128-002",
+                    "root_service": "order-worker-service",
+                    "fault_type": "无界缓存导致内存泄漏与 Full GC 风暴",
+                    "evidence_ids": ["EV-2", "EV-3"],
+                    "summary": "订单导出异步任务把 184 万条报表塞进无界内存缓存，导致 8GB 堆打满触发 OOM。",
+                    "remediation_steps": ["先采集堆转储留证并单副本滚动重启释放内存", "将 ExportReportCache 改造为有界缓存或分页导出"],
+                    "explanation": "- **指标**：内存从 62% 线性爬升至 93.8%（EV-2）\n- **日志**：出现 OutOfMemoryError（EV-3）",
+                    "next_check": "确认内存回落至 70% 以下。",
+                },
+            ),
+        ],
+    )
+    verdict = validate_diagnosis(cross_midnight)
+    assert verdict.level == "confirmed"
+    assert verdict.verified_metric is True
+    assert verdict.verified_log is True
+
+    rendered = render_diagnosis(verdict)
+    assert "# 排障结论" in rendered
+    assert "> **一句话结论**：订单导出异步任务把 184 万条报表塞进无界内存缓存，导致 8GB 堆打满触发 OOM。" in rendered
+    assert "| 结论状态 | **已确认** |" in rendered
+    assert "## 建议处置（只读模式，未执行变更）" in rendered
+    assert "1. 先采集堆转储留证并单副本滚动重启释放内存" in rendered
+    assert "mock_demo" in rendered
+
+    # 2. 完全在告警窗外的历史查询仍必须拒绝并降级为 suspected
+    stale_query = cross_midnight.model_copy(deep=True)
+    stale_query.tool_traces[1].args = {
+        "service_name": "order-worker-service",
+        "start_time": "2026-11-27 10:00:00",
+        "end_time": "2026-11-27 11:00:00",
+    }
+    stale_verdict = validate_diagnosis(stale_query)
+    assert stale_verdict.level == "suspected"
+    assert stale_verdict.verified_metric is False
+
+    # 3. 无 data_points 的快照指标工具（如 query_latency_metrics）在 alert_triggered=True 时应支持 confirmed
+    snapshot_case = PiRunResult(
+        run_id="r-snap",
+        provider="openai-compat",
+        model="deepseek-flash",
+        settled=True,
+        status="completed",
+        final_text="ok",
+        tool_traces=[
+            ToolCallTrace(
+                tool_call_id="t1",
+                evidence_id="EV-1",
+                tool_name="mcp__monitor__list_active_alerts",
+                evidence={
+                    "data_source_mode": "mock_demo",
+                    "alerts": [
+                        {
+                            "alert_id": "AL-20261128-005",
+                            "first_triggered_at": "2026-11-28 23:55:00",
+                            "last_triggered_at": "2026-11-29 00:15:00",
+                        }
+                    ],
+                },
+            ),
+            ToolCallTrace(
+                tool_call_id="t2",
+                evidence_id="EV-2",
+                tool_name="mcp__monitor__query_latency_metrics",
+                evidence={"data_source_mode": "mock_demo", "service_name": "payment-core-service", "alert_triggered": True},
+            ),
+            ToolCallTrace(
+                tool_call_id="t3",
+                evidence_id="EV-3",
+                tool_name="mcp__cls__search_log",
+                evidence={
+                    "data_source_mode": "mock_demo",
+                    "logs": [{"service_name": "payment-core-service", "timestamp": "2026-11-29 00:05:00", "level": "ERROR"}],
+                },
+            ),
+            ToolCallTrace(
+                tool_call_id="t4",
+                tool_name="submit_diagnosis",
+                args={
+                    "level": "confirmed",
+                    "alert_id": "AL-20261128-005",
+                    "root_service": "payment-core-service",
+                    "fault_type": "HTTP 503 不可用",
+                    "evidence_ids": ["EV-2", "EV-3"],
+                    "explanation": "503 错误率 68.5%。",
+                    "next_check": "回滚 v2.14.3。",
+                },
+            ),
+        ],
+    )
+    assert validate_diagnosis(snapshot_case).level == "confirmed"

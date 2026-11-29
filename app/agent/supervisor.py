@@ -22,7 +22,7 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 
 from app.config import config
-from app.core.llm_factory import llm_factory
+from app.core.llm_factory import create_light_chat_model, llm_factory
 from app.services.vector_embedding_service import vector_embedding_service
 
 
@@ -409,11 +409,7 @@ async def general_chat_node(state: SupervisorState) -> Dict[str, Any]:
     """日常问候与通用对话 Worker 节点"""
     messages = state["messages"]
     last_query = str(messages[-1].content)
-    model = llm_factory.create_chat_model(
-        model=config.supervisor_model,
-        temperature=0.7,
-        streaming=False,
-    )
+    model = create_light_chat_model()
     resp = await model.ainvoke([
         SystemMessage(content="你是智能 OnCall 运维系统的助手。请礼貌、简洁地回应用户的日常问候或针对系统能力的咨询。"),
         HumanMessage(content=last_query)

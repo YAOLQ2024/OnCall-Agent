@@ -27,6 +27,8 @@ from langgraph.checkpoint.base import (
 )
 from loguru import logger
 
+from app.storage.session_db import session_db_manager
+
 
 class SqliteSaver(BaseCheckpointSaver[int]):
     """LangGraph 状态机 SQLite 持久化 Checkpoint 存储器。"""
@@ -376,4 +378,4 @@ class SqliteSaver(BaseCheckpointSaver[int]):
 
 
 # 全局单例持久化 Saver
-sqlite_checkpointer = SqliteSaver()
+sqlite_checkpointer = SqliteSaver(session_db_manager.db_path)

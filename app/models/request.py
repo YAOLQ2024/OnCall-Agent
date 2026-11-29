@@ -5,6 +5,7 @@
 
 from pydantic import BaseModel, Field
 
+from app.models.chat_generation import ThinkingLevel
 from app.models.memory import MemoryScope
 
 
@@ -23,6 +24,11 @@ class ChatRequest(BaseModel):
                 "Question": "什么是向量数据库？"
             }
         }
+
+
+class StreamingChatRequest(ChatRequest):
+    model_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reasoning_effort: ThinkingLevel | None = None
 
 
 class ClearRequest(BaseModel):

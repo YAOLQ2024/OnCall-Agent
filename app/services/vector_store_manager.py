@@ -57,13 +57,17 @@ class VectorStoreManager:
                 )
                 async_client = store.aclient
                 if store.col is not None:
-                    fields = {field.name: field for field in store.col.schema.fields}
-                    vector = fields.get("vector")
-                    if vector is None or vector.params.get("dim") != config.qwen_embedding_dimensions:
+                    schema = await run_in_threadpool(
+                        store.client.describe_collection, config.rag_collection_name,
+                        timeout=config.milvus_timeout / 1000,
+                    )
+                    vector = next((field for field in schema.get("fields", []) if field["name"] == "vector"), {})
+                    dimension = (vector.get("params") or {}).get("dim")
+                    if dimension not in (config.qwen_embedding_dimensions, str(config.qwen_embedding_dimensions)):
                         raise RuntimeError(
                             "父子向量集合维度与当前 embedding 配置不一致，请配置新集合并重建索引"
                         )
-                    if not store.col.schema.enable_dynamic_field:
+                    if not schema.get("enable_dynamic_field"):
                         raise RuntimeError("父子召回需要支持动态 metadata 的独立集合，请配置新集合")
             except BaseException as error:
                 if store is not None:

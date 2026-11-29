@@ -105,7 +105,7 @@ class TestMCPDisambiguation(unittest.TestCase):
         self.assertEqual(t2.description, "new_desc")
         self.assertEqual(t1.name, "test_tool")  # 保证不可变性
 
-    def test_warning_logged_only_once_on_repeated_calls(self):
+    def test_alias_logged_at_trace_once_on_repeated_calls(self):
         from unittest.mock import patch
         from app.agent.mcp_client import _logged_collision_signatures
 
@@ -117,19 +117,19 @@ class TestMCPDisambiguation(unittest.TestCase):
             "s2": [make_tool("dup_tool", "desc2")],
         }
 
-        with patch("app.agent.mcp_client.logger.warning") as mock_warn:
-            # 第一次调用，应当记录并打印 warning
+        with patch("app.agent.mcp_client.logger.trace") as mock_trace:
+            # 第一次调用，应当记录 TRACE 级别的别名分配
             disambiguate_tools(tools_by_server, LOCAL_TOOL_NAMES)
-            self.assertEqual(mock_warn.call_count, 2)  # s1 与 s2 各一条
+            self.assertEqual(mock_trace.call_count, 2)  # s1 与 s2 各一条
 
             # 第二次调用（模拟前端每 10s 轮询 /api/tools/status 或 snapshot）
             disambiguate_tools(tools_by_server, LOCAL_TOOL_NAMES)
             # call_count 依然保持为 2，不再重复打印刷屏！
-            self.assertEqual(mock_warn.call_count, 2)
+            self.assertEqual(mock_trace.call_count, 2)
 
             # 第三次调用
             disambiguate_tools(tools_by_server, LOCAL_TOOL_NAMES)
-            self.assertEqual(mock_warn.call_count, 2)
+            self.assertEqual(mock_trace.call_count, 2)
 
 
 if __name__ == "__main__":

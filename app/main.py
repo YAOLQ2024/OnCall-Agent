@@ -13,7 +13,7 @@ import os
 
 from app.config import config
 from loguru import logger
-from app.api import chat, health, file, aiops, knowledge, tools, auth, sessions, memory
+from app.api import chat, health, file, aiops, knowledge, tools, auth, sessions, memory, webhooks
 from app.agent.mcp_client import mcp_registry
 from app.core.milvus_client import milvus_manager
 from app.services.parent_document_service import parent_document_service
@@ -22,6 +22,7 @@ from app.services.knowledge_retrieval_service import knowledge_retrieval_service
 from app.agent.supervisor import supervisor_router
 from app.core.tracing import flush_langsmith
 from app.services.memory_worker import MemoryWorker
+from app.services.webhook_service import webhook_service
 
 
 @asynccontextmanager
@@ -47,13 +48,17 @@ async def lifespan(app: FastAPI):
         service = memory.memory_service
         worker = MemoryWorker(service.jobs, service.vectors, config)
         await worker.start()
+        webhook_service.start()
         try:
             yield
         finally:
             try:
-                await worker.close()
+                await webhook_service.close()
             finally:
-                await mcp_registry.close()
+                try:
+                    await worker.close()
+                finally:
+                    await mcp_registry.close()
     finally:
         logger.info("🔌 正在关闭 Milvus 连接...")
         try:
@@ -97,6 +102,7 @@ app.include_router(memory.router, prefix="/api", tags=["长期记忆"])
 app.include_router(chat.router, prefix="/api", tags=["对话"])
 app.include_router(file.router, prefix="/api", dependencies=[Depends(auth.resolve_user_id)], tags=["文件管理"])
 app.include_router(aiops.router, prefix="/api", tags=["AIOps智能运维"])
+app.include_router(webhooks.router, prefix="/api")
 app.include_router(knowledge.router, prefix="/api", dependencies=[Depends(auth.resolve_user_id)], tags=["知识库检索"])
 app.include_router(tools.router, prefix="/api", dependencies=[Depends(auth.resolve_user_id)], tags=["工具状态"])
 

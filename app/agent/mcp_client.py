@@ -101,8 +101,8 @@ def disambiguate_tools(
                 sig = (raw_name, tuple(sorted(tool_occurrences[raw_name])), new_name)
                 if sig not in _logged_collision_signatures:
                     _logged_collision_signatures.add(sig)
-                    logger.warning(
-                        "⚠️ [MCP 工具冲突自动消歧] 检测到工具 '{}' 在多个服务中重复定义 (冲突来源: {})，已自动重命名为 '{}'",
+                    logger.trace(
+                        "MCP 注册表工具同名：{}（服务 {}），绑定为 {}",
                         raw_name, tool_occurrences[raw_name], new_name,
                     )
                 server_tools.append(cloned)

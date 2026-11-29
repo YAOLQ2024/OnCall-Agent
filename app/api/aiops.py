@@ -152,7 +152,7 @@ async def diagnose_stream(request: AIOpsRequest, uid: CurrentUser):
                         session_db_manager, uid, session_id, user_message_id, symptoms, report, snapshot, diagnostic=True,
                         execution_trace=execution_trace,
                     )}
-                elif event.get("type") in {"plan", "step_complete"}:
+                elif event.get("type") in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
                     execution_trace.append({"type": "aiops_progress", "data": event})
                 # 发送事件
                 yield {

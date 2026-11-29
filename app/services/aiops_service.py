@@ -16,11 +16,20 @@ from loguru import logger
 from app.agent.pi_harness import PiHarnessConfig, PiRpcRunner, PiRunResult, SandboxManager
 from app.agent.pi_harness.diagnosis import render_diagnosis, validate_diagnosis
 from app.config import config
+from app.utils.trace_preview import trace_preview
 from app.core.llm_factory import model_error_message
+from app.models.chat_generation import ChatGeneration
 from app.models.memory_runtime import MEMORY_POLICY, MemoryRunContext, bound_context
 from app.storage.session_db import session_db_manager
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+def _tool_preview(args):
+    return {
+        "args_preview": trace_preview(args, 1200),
+        "command_preview": trace_preview(args.get("command"), 800) if isinstance(args, dict) else "",
+    }
+
 
 # 保持绝对静态的系统前缀指令，严禁混入动态时间或每轮记忆以保护 Prefix KV Cache
 SRE_SYSTEM_PROMPT = (
@@ -36,7 +45,7 @@ SRE_SYSTEM_PROMPT = (
     "   - Use `confirmed` ONLY when BOTH an anomalous metric AND a WARN/ERROR/FATAL log (or error trace) identify the same culprit inside the alert window and explain its impact.\n"
     "   - Use `suspected` when an anomalous metric identifies the culprit inside the alert window but logs show only INFO/no errors (or corroboration is incomplete), and clearly state the next verification check.\n"
     "   - Use `insufficient_evidence` when active alerts are empty, evidence is missing/contradictory, or the budget runs out.\n"
-    "4. Keep explanation consistent with your submitted level, use read-only tools only, and suggest approval-gated remediation and recovery verification metrics."
+    "4. Write for human SRE readability: populate `summary` with 1-2 plain Chinese sentences stating what failed, why, and business impact; populate `remediation_steps` with ordered approval-gated actions (mitigate first, fix root cause second); and format `explanation` as concise Markdown bullets (metrics, logs/traces, excluded unrelated alerts, recovery verification) instead of a dense wall of text."
 )
 
 
@@ -97,6 +106,7 @@ class AIOpsService:
         *,
         memory_context: MemoryRunContext | None = None,
         pi_config_override: PiHarnessConfig | None = None,
+        generation: ChatGeneration | None = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """在隔离沙盒中执行 Pi Agent 排障，并向 FastAPI 网关推送兼容 SSE 的事件流。"""
         logger.info(f"[会话 {session_id}] 启动 Pi Agent Harness 执行排障任务")
@@ -121,8 +131,16 @@ class AIOpsService:
                 session_dir=str(session_store),
                 append_system_prompt=SRE_SYSTEM_PROMPT,
             )
+            if generation is not None:
+                cfg = cfg.model_copy(update={
+                    "provider": generation.provider,
+                    "model": generation.model,
+                    "thinking_level": generation.level,
+                    "thinking_format": generation.vendor,
+                })
             prompt = build_pi_prompt_with_memory(user_input, memory_context, user_id, session_id)
             step_index = 0
+            public_progress = ""
             result: PiRunResult | None = None
             terminal_message = ""
 
@@ -137,6 +155,19 @@ class AIOpsService:
                             "message": ev.message,
                             "data": ev.data,
                         }
+                    elif ev.type == "text_delta":
+                        public_progress = (public_progress + ev.message)[:2400]
+                    elif ev.type == "tool_start":
+                        note = trace_preview(public_progress, 420)
+                        public_progress = ""
+                        if note:
+                            yield {"type": "status", "stage": "assistant_progress", "message": note}
+                        yield {
+                            "type": "tool_start",
+                            "current_step": ev.data.get("tool_name"),
+                            "tool_call_id": ev.data.get("tool_call_id"),
+                            **_tool_preview(ev.data.get("args")),
+                        }
                     elif ev.type == "tool_end":
                         step_index += 1
                         tool_name = str(ev.data.get("tool_name", "unknown"))
@@ -148,15 +179,19 @@ class AIOpsService:
                             "tool_call_id": ev.data.get("tool_call_id"),
                             "blocked_code": ev.data.get("blocked_code"),
                             "offloaded_artifact": ev.data.get("offloaded_artifact"),
-                            "result_preview": ev.data.get("output_preview", ""),
+                            "result_preview": ev.data.get("result_preview") or trace_preview(ev.data.get("output_preview")),
+                            **_tool_preview(ev.data.get("args")),
+                            "is_error": ev.data.get("is_error", False),
+                            "duration_ms": ev.data.get("duration_ms"),
+                            "evidence_id": ev.data.get("evidence_id"),
                             "remaining_steps": max(0, cfg.max_steps - step_index),
                         }
                     elif ev.type == "blocked":
                         yield {
                             "type": "status",
                             "stage": "harness_blocked",
-                            "message": ev.message,
-                            "blocked": ev.data,
+                            "message": trace_preview(ev.message, 420),
+                            "blocked": {**ev.data, "reason": trace_preview(ev.data.get("reason"), 420)},
                         }
                     elif ev.type in {"complete", "error"}:
                         result = PiRunResult.model_validate(ev.data)

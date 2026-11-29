@@ -114,6 +114,7 @@ class SandboxWorkspace:
         model_id: str,
         api_base: str,
         api_key_env_var: str = "LLM_API_KEY",
+        thinking_format: str | None = None,
     ) -> Path:
         """在沙盒内动态渲染 .pi/agent/（settings.json + models.json），支持任意 OpenAI 兼容端点与模型名而无需改源码。"""
         target_dir = self.resolve_path(".pi/agent")
@@ -188,6 +189,18 @@ class SandboxWorkspace:
                 )
                 entry["models"] = existing_models
                 providers[provider] = entry
+
+        if thinking_format is not None:
+            model = next(model for model in providers[provider]["models"] if model.get("id") == model_id)
+            model["reasoning"] = True
+            model["compat"] = {
+                **model.get("compat", {}),
+                "thinkingFormat": thinking_format,
+                "supportsReasoningEffort": True,
+                "requiresReasoningContentOnAssistantMessages": thinking_format == "deepseek",
+            }
+            model["thinkingLevelMap"] = {"max": "max"} if thinking_format == "deepseek" else {"xhigh": "xhigh"}
+            model["maxTokens"] = 32768
 
         (target_dir / "models.json").write_text(
             json.dumps(models_data, ensure_ascii=False, indent=2),

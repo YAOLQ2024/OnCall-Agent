@@ -231,14 +231,22 @@
             }
 
             const isBuiltin = (name) => name === 'cls' || name === 'monitor';
-
+            const serviceKey = (name) => name.toLowerCase().replaceAll('-', '_');
+            const piByName = new Map(this.piServers.map(server => [serviceKey(server.name), server]));
+            const registryNames = new Set(this.serversData.map(server => serviceKey(server.name)));
+            const labelFor = (status) => status === 'available' ? '就绪' : status === 'unavailable' ? '未加载工具' : '待探测';
             const rows = [
-                ...this.piServers.map(server => ({ ...server, runtime: 'Pi 排障', pi: true })),
-                ...this.serversData.map(server => ({ ...server, runtime: '工具注册表' })),
+                ...this.serversData.map(server => ({
+                    ...server, runtime: '工具注册表', pi: piByName.get(serviceKey(server.name)),
+                })),
+                ...this.piServers
+                    .filter(server => !registryNames.has(serviceKey(server.name)))
+                    .map(server => ({ ...server, runtime: 'Pi 排障', pi: server })),
             ];
             listEl.innerHTML = rows.map(server => {
                 const statusClass = server.status || 'checking';
-                const statusLabel = statusClass === 'available' ? '就绪' : statusClass === 'unavailable' ? '未加载工具' : '待探测';
+                const statusLabel = labelFor(statusClass);
+                const showPiStatus = server.runtime === '工具注册表' && ['available', 'unavailable'].includes(server.pi?.status);
                 const toolsCount = (server.tools || []).length;
                 const toolPills = (server.tools || []).map(t => `<span class="mcp-tool-pill">🔨 ${escapeHtml(t)}</span>`).join('');
 
@@ -250,13 +258,14 @@
                                 <span class="mcp-server-name">${escapeHtml(server.label || server.name)}</span>
                                 <span class="mcp-badge">${escapeHtml(server.name)}</span>
                                 <span class="mcp-badge">${server.runtime} · ${statusLabel}</span>
+                                ${showPiStatus ? `<span class="mcp-badge" title="${escapeHtml((server.pi.tools || []).join(', '))}">Pi 排障 · ${labelFor(server.pi.status)}</span>` : ''}
                                 <span class="mcp-badge" style="background: rgba(148, 163, 184, 0.15); color: var(--text-secondary);">${escapeHtml(server.transport || 'stdio')}</span>
                                 ${isBuiltin(server.name) ? '<span class="mcp-badge" style="background: rgba(245, 158, 11, 0.12); color: #b45309;">内置服务</span>' : ''}
                             </div>
                             <div class="mcp-card-actions">
                                 <span style="font-size: 12px; color: var(--text-muted); margin-right: 4px;">${toolsCount} 个工具可用</span>
                                 ${this.canManage && server.pi && !isBuiltin(server.name) ? `
-                                    <button class="mcp-btn-sm mcp-btn-danger" type="button" data-remove-server="${escapeHtml(server.name)}">移除</button>
+                                    <button class="mcp-btn-sm mcp-btn-danger" type="button" data-remove-server="${escapeHtml(server.pi.name)}">移除</button>
                                 ` : ''}
                             </div>
                         </div>

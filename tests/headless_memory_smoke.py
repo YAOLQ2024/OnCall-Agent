@@ -224,7 +224,7 @@ def run_m3(cdp, client):
             click("newChatBtn")
         value("messageInput", "连接池告警 ERR-503")
         click("sendButton")
-        cdp.wait("!document.getElementById('sendButton').disabled")
+        cdp.wait("!document.getElementById('messageInput').disabled")
         expect = f"M3 model received {language}/{detail}; cases={int(case is not None)}"
         assistant = "[...document.querySelectorAll('#chatMessages .message.assistant')].at(-1)"
         cdp.wait(f"({assistant})?.querySelector('.message-content')?.textContent.includes({json.dumps(expect)})")
@@ -238,8 +238,6 @@ def run_m3(cdp, client):
 
     profile("zh-CN", "concise")
     send("zh-CN", "concise", case="ALICE-PRIVATE")
-    click("modeSelectorBtn")
-    cdp.evaluate("document.querySelector('[data-mode=quick]').click()")
     send("zh-CN", "concise", case="ALICE-PRIVATE")
     sessions = client.get("/api/sessions").json()["data"]["sessions"]
     assert len(sessions) == 2 and len({session["session_id"] for session in sessions}) == 2
@@ -249,8 +247,6 @@ def run_m3(cdp, client):
     assert "ALICE-PRIVATE" not in cdp.evaluate("document.getElementById('chatMessages').textContent")
 
     login("alice", "Alice")
-    click("modeSelectorBtn")
-    cdp.evaluate("document.querySelector('[data-mode=stream]').click()")
     send("zh-CN", "concise", case="ALICE-PRIVATE")
     click("memoryBtn")
     click("memoryIncidentTab")
@@ -279,6 +275,13 @@ def run_m4(cdp, client, db_path, late_started, late_release, late_returned):
     def click(id):
         cdp.evaluate(f"document.getElementById({id!r}).click()")
 
+    def enter_message(message):
+        cdp.evaluate(f"""(() => {{
+            const input = document.getElementById('messageInput');
+            input.value = {json.dumps(message)};
+            input.dispatchEvent(new Event('input', {{bubbles: true}}));
+        }})()""")
+
     def wait_text(id, expected):
         cdp.wait(f"document.getElementById({id!r}).textContent.includes({json.dumps(expected)})")
 
@@ -306,9 +309,9 @@ def run_m4(cdp, client, db_path, late_started, late_release, late_returned):
     click("memorySaveBtn")
     wait_text("memoryProfileStatusText", "画像已保存")
     click("closeMemoryBtn")
-    cdp.evaluate("document.getElementById('messageInput').value = 'chat 以后默认先给结论，英文术语旁附中文翻译'")
+    enter_message("chat 以后默认先给结论，英文术语旁附中文翻译")
     click("sendButton")
-    cdp.wait("!document.getElementById('sendButton').disabled")
+    cdp.wait("!document.getElementById('messageInput').disabled")
     click("memoryBtn")
     cdp.wait("!document.getElementById('memoryProfileFields').disabled")
     click("memoryJobsTab")
@@ -337,9 +340,9 @@ def run_m4(cdp, client, db_path, late_started, late_release, late_returned):
     assert client.get("/api/memory/profile").json()["data"]["profile"]["response_preferences"] == ["英文术语旁附中文翻译", "用短句总结"]
     click("closeMemoryBtn")
     click("newChatBtn")
-    cdp.evaluate("document.getElementById('messageInput').value = 'chat DNS 是什么'")
+    enter_message("chat DNS 是什么")
     click("sendButton")
-    cdp.wait("!document.getElementById('sendButton').disabled && document.querySelector('.memory-recall-badge')?.textContent.includes('已参考个人画像')")
+    cdp.wait("!document.getElementById('messageInput').disabled && document.querySelector('.memory-recall-badge')?.textContent.includes('已参考个人画像')")
     click("memoryBtn")
 
     incident_response = client.post("/api/chat", json={

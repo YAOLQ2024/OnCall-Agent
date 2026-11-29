@@ -1,6 +1,7 @@
 """RAG Agent 服务 - 基于 LangGraph 和千问 OpenAI 兼容接口。"""
 
 import asyncio
+import json
 import re
 from typing import Annotated, Any, AsyncGenerator, Dict, Sequence
 
@@ -18,11 +19,13 @@ from loguru import logger
 from langsmith import traceable
 from typing_extensions import TypedDict
 from app.config import config
-from app.core.llm_factory import llm_factory, model_error_message
+from app.utils.trace_preview import trace_preview
+from app.core.llm_factory import create_generation_model, llm_factory, model_error_message
 from app.tools import get_current_time, retrieve_knowledge, search_web
 from app.agent.mcp_client import mcp_registry
 from app.agent.rag_context_middleware import RagContextDedupMiddleware
 from app.agent.memory_context_middleware import MemoryContextMiddleware
+from app.models.chat_generation import ChatGeneration
 from app.models.memory_runtime import MemoryRunContext, bound_context
 from app.agent.compactor import (
     ContextCompactorMiddleware,
@@ -190,13 +193,7 @@ class RagAgentService:
         # 合并所有工具
         all_tools = self.tools + self.mcp_tools
 
-        self.agent = create_agent(
-            self.model,
-            tools=all_tools,
-            middleware=[ContextCompactorMiddleware(), RagContextDedupMiddleware(), MemoryContextMiddleware()],
-            context_schema=MemoryRunContext,
-            checkpointer=self.checkpointer,
-        )
+        self.agent = self._build_agent(self.model, all_tools)
 
         self._tools_version = version
 
@@ -205,6 +202,15 @@ class RagAgentService:
             tool_names = [tool.name if hasattr(tool, "name") else str(tool) for tool in all_tools]
             logger.info(f"可用工具列表: {', '.join(tool_names)}")
         return self.agent
+
+    def _build_agent(self, model, tools):
+        return create_agent(
+            model,
+            tools=tools,
+            middleware=[ContextCompactorMiddleware(), RagContextDedupMiddleware(), MemoryContextMiddleware()],
+            context_schema=MemoryRunContext,
+            checkpointer=self.checkpointer,
+        )
 
     def _build_system_prompt(self) -> str:
         """
@@ -318,6 +324,7 @@ class RagAgentService:
         user_id: str = "sre_alice",
         *,
         memory_context: MemoryRunContext | None = None,
+        generation: ChatGeneration | None = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         流式处理用户问题（逐步返回答案片段）
@@ -332,7 +339,11 @@ class RagAgentService:
                 - data: 具体内容
         """
         try:
-            agent = await self._initialize_agent()
+            if generation is None:
+                agent = await self._initialize_agent()
+            else:
+                _, mcp_tools = mcp_registry.snapshot()
+                agent = self._build_agent(create_generation_model(generation), self.tools + mcp_tools)
 
             logger.info(f"[会话 {session_id}] RAG Agent 收到查询（流式）: {question}")
 
@@ -360,6 +371,9 @@ class RagAgentService:
             compaction_token = compaction_event_emitter.set(compaction_queue)
 
             seen_tool_calls: set[str] = set()
+            tool_args_by_id: dict[str, str] = {}
+            tool_ids_by_index: dict[int, str] = {}
+            tool_message_id = None
             web_references: list[dict[str, str]] = []
             doc_references: list[dict[str, str]] = []
             rag_full_answer = ""
@@ -382,6 +396,16 @@ class RagAgentService:
 
                     # 1. 拦截模型规划发起的工具调用
                     if message_type in ("AIMessage", "AIMessageChunk"):
+                        if token.id != tool_message_id:
+                            tool_message_id = token.id
+                            tool_ids_by_index.clear()
+                        for part in getattr(token, "tool_call_chunks", ()):
+                            index = part.get("index")
+                            if part.get("id"):
+                                tool_ids_by_index[index] = part["id"]
+                            call_id = tool_ids_by_index.get(index)
+                            if call_id:
+                                tool_args_by_id[call_id] = (tool_args_by_id.get(call_id, "") + (part.get("args") or ""))[:12000]
                         tool_calls = getattr(token, "tool_calls", None)
                         if tool_calls and isinstance(tool_calls, list):
                             for tc in tool_calls:
@@ -389,15 +413,12 @@ class RagAgentService:
                                 tc_id = tc.get("id") or tc_name
                                 if tc_name and tc_id not in seen_tool_calls:
                                     seen_tool_calls.add(tc_id)
-                                    query_arg = (tc.get("args") or {}).get("query", "")
+                                    args = tc.get("args")
+                                    if args and not getattr(token, "tool_call_chunks", ()):
+                                        tool_args_by_id[tc_id] = json.dumps(args, ensure_ascii=False)
                                     yield {
                                         "type": "tool_call",
-                                        "data": {
-                                            "tool": tc_name,
-                                            "status": "调用中",
-                                            "query": query_arg,
-                                            "details": f"参数: {query_arg}" if query_arg else "正在准备执行...",
-                                        }
+                                        "data": {"tool": tc_name, "tool_call_id": tc_id, "status": "调用中"},
                                     }
 
                         # 文本片段流式输出
@@ -424,56 +445,35 @@ class RagAgentService:
                         raw_content = str(getattr(token, "content", ""))
                         artifact = getattr(token, "artifact", None)
 
+                        call_id = getattr(token, "tool_call_id", "") or tool_name
+                        args_text = tool_args_by_id.pop(call_id, "")
+                        try:
+                            args_preview = trace_preview(json.loads(args_text), 1200) if args_text else ""
+                        except ValueError:
+                            args_preview = ""
+                        trace = {
+                            "tool": tool_name,
+                            "tool_call_id": call_id,
+                            "status": "已完成",
+                            "args_preview": args_preview,
+                            "result_preview": trace_preview(raw_content),
+                            "is_error": getattr(token, "status", None) == "error",
+                        }
                         if tool_name == "search_web":
                             parsed_refs = _extract_web_references(raw_content)
                             web_references.extend(parsed_refs)
-                            details = f"检索完成，找到 {len(parsed_refs)} 条公网参考资料" if parsed_refs else "公网检索完成"
-                            yield {
-                                "type": "tool_call",
-                                "data": {
-                                    "tool": "search_web",
-                                    "status": "已完成",
-                                    "details": details,
-                                }
-                            }
+                            trace["details"] = f"找到 {len(parsed_refs)} 条公网参考资料"
                         elif tool_name == "retrieve_knowledge":
                             parsed_docs = _extract_doc_references(artifact if artifact else raw_content)
                             doc_references.extend(parsed_docs)
-                            doc_count = len(parsed_docs)
-                            doc_names = [d["filename"] for d in parsed_docs][:3]
-                            yield {
-                                "type": "tool_call",
-                                "data": {
-                                    "tool": "retrieve_knowledge",
-                                    "status": "已完成",
-                                    "details": f"内部知识库检索完成，召回 {doc_count} 篇相关文档",
-                                }
-                            }
                             yield {
                                 "type": "search_results",
                                 "data": {
-                                    "count": doc_count,
-                                    "docs": doc_names,
-                                }
+                                    "count": len(parsed_docs),
+                                    "docs": [d["filename"] for d in parsed_docs][:3],
+                                },
                             }
-                        elif tool_name == "get_current_time":
-                            yield {
-                                "type": "tool_call",
-                                "data": {
-                                    "tool": "get_current_time",
-                                    "status": "已完成",
-                                    "details": f"当前时间: {raw_content.strip()}",
-                                }
-                            }
-                        else:
-                            yield {
-                                "type": "tool_call",
-                                "data": {
-                                    "tool": tool_name,
-                                    "status": "已完成",
-                                    "details": "执行完成",
-                                }
-                            }
+                        yield {"type": "tool_call", "data": trace}
 
                 # 消费任何尾部遗留的压缩通知
                 while not compaction_queue.empty():

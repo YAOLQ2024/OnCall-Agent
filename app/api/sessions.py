@@ -14,6 +14,7 @@ from loguru import logger
 
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
+from app.utils.trace_preview import redact_history_trace
 from app.services.aiops_service import aiops_service
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -77,7 +78,10 @@ async def get_session_detail(
         "message": "success",
         "data": {
             "session": meta.model_dump(),
-            "messages": [m.model_dump() for m in messages],
+            "messages": [
+                {**m.model_dump(), "execution_trace": redact_history_trace(m.execution_trace)}
+                for m in messages
+            ],
         }
     }
 

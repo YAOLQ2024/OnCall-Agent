@@ -25,6 +25,8 @@ class DiagnosisVerdict(BaseModel):
     fault_type: str = Field(default="", max_length=128)
     alert_id: str = Field(default="", max_length=128)
     evidence_ids: list[str] = Field(default_factory=list, max_length=12)
+    summary: str = Field(default="", max_length=600)
+    remediation_steps: list[str] = Field(default_factory=list, max_length=6)
     explanation: str = Field(default="", max_length=3000)
     next_check: str = Field(default="", max_length=1000)
     verified_metric: bool = False
@@ -78,7 +80,13 @@ def _in_window(value: Any, window: tuple[float, float]) -> bool:
     return at is not None and window[0] <= at <= window[1]
 
 
-def _metric_matches(payload: dict, args: Any, window: tuple[float, float], fixture_window: tuple[float, float] | None) -> bool:
+def _metric_matches(
+    tool_name: str,
+    payload: dict,
+    args: Any,
+    window: tuple[float, float],
+    fixture_window: tuple[float, float] | None,
+) -> bool:
     triggered = (
         payload.get("alert_triggered") is True
         or (isinstance(payload.get("alert_info"), dict) and payload["alert_info"].get("triggered") is True)
@@ -88,19 +96,35 @@ def _metric_matches(payload: dict, args: Any, window: tuple[float, float], fixtu
         return False
     if fixture_window:
         return window[0] <= fixture_window[0] <= fixture_window[1] <= window[1]
+    if tool_name in {"mcp__monitor__query_disk_metrics", "mcp__monitor__query_latency_metrics"} and "data_points" not in payload:
+        return True
     start = args.get("start_time", "") if isinstance(args, dict) else ""
     end = args.get("end_time", "") if isinstance(args, dict) else ""
     requested_start, requested_end = _time(start), _time(end)
     if requested_start is not None or requested_end is not None:
-        if (requested_start is None or requested_end is None
-                or not window[0] <= requested_start <= requested_end <= window[1]):
+        if (
+            requested_start is None
+            or requested_end is None
+            or requested_start > requested_end
+            or requested_start > window[1]
+            or requested_end < window[0]
+        ):
             return False
-    day = start[:10] if isinstance(start, str) and isinstance(end, str) and start[:10] == end[:10] else ""
+    candidate_days = list(dict.fromkeys(
+        day for day in (
+            start[:10] if isinstance(start, str) and len(start) >= 10 else "",
+            end[:10] if isinstance(end, str) and len(end) >= 10 else "",
+            datetime.fromtimestamp(window[0]).strftime("%Y-%m-%d"),
+            datetime.fromtimestamp(window[1]).strftime("%Y-%m-%d"),
+        )
+        if day
+    ))
     for point in payload.get("data_points", []):
         ts = point.get("timestamp")
-        if day and isinstance(ts, str) and len(ts) == 5:
-            ts = f"{day} {ts}"
-        if _in_window(ts, window):
+        if isinstance(ts, str) and len(ts) == 5:
+            if any(_in_window(f"{day} {ts}", window) for day in candidate_days):
+                return True
+        elif _in_window(ts, window):
             return True
     return False
 
@@ -184,7 +208,7 @@ def validate_diagnosis(result: PiRunResult) -> DiagnosisVerdict:
             data = trace.evidence or {}
             if trace.tool_name in {"mcp__monitor__" + name for name in METRIC_TOOLS}:
                 if str(data.get("service_name", "")).casefold() == service:
-                    if _metric_matches(data, trace.args, window, result.fixture_metric_window):
+                    if _metric_matches(trace.tool_name, data, trace.args, window, result.fixture_metric_window):
                         matched_metric_tools.add(trace.tool_name)
             elif trace.tool_name == "mcp__monitor__query_all_services_metrics" and result.fixture_metric_window:
                 if window[0] <= result.fixture_metric_window[0] <= result.fixture_metric_window[1] <= window[1]:
@@ -235,19 +259,47 @@ def validate_diagnosis(result: PiRunResult) -> DiagnosisVerdict:
     return verdict
 
 
+def _cell(text: str) -> str:
+    return " ".join(str(text).splitlines()).replace("|", "\\|").strip()
+
+
 def render_diagnosis(verdict: DiagnosisVerdict) -> str:
-    lines = [f"# 排障报告\n\n**结论状态：{LABELS[verdict.level]}**"]
-    if "mock_demo" in verdict.data_source_modes:
-        lines.append("**数据来源：** 内置演示模拟数据（`mock_demo`，非生产实时数据源；生产部署请设置 `ONCALL_REQUIRE_LIVE_DATA=true` 并接入真实监控/日志端点）")
-    if verdict.alert_id:
-        lines.append(f"**告警：** {verdict.alert_id}")
-    if verdict.root_service or verdict.fault_type:
-        label = "根因" if verdict.level == "confirmed" else "候选根因"
-        lines.append(f"**{label}：** {verdict.root_service} {verdict.fault_type}".rstrip())
-    if verdict.explanation:
-        lines.append("**排障分析**\n\n" + verdict.explanation)
+    sections = ["# 排障结论"]
+    if verdict.summary.strip():
+        sections.append(f"> **一句话结论**：{verdict.summary.strip()}")
+
+    rows = [("结论状态", f"**{LABELS[verdict.level]}**")]
+    if verdict.root_service.strip():
+        svc_label = "根因服务" if verdict.level == "confirmed" else "候选服务"
+        rows.append((svc_label, f"`{_cell(verdict.root_service)}`"))
+    if verdict.fault_type.strip():
+        fault_label = "故障根因" if verdict.level == "confirmed" else "候选根因"
+        rows.append((fault_label, _cell(verdict.fault_type)))
+    if verdict.alert_id.strip():
+        rows.append(("关联告警", f"`{_cell(verdict.alert_id)}`"))
     if verdict.evidence_ids:
-        lines.append("**证据编号：** " + "、".join(verdict.evidence_ids))
-    if verdict.next_check:
-        lines.append(f"**后续核验：** {verdict.next_check}")
-    return "\n\n".join(lines)
+        refs = "、".join(f"`{_cell(eid)}`" for eid in verdict.evidence_ids)
+        rows.append(("证据编号", refs))
+
+    table_lines = ["| 项目 | 内容 |", "| :--- | :--- |"]
+    table_lines.extend(f"| {key} | {val} |" for key, val in rows)
+    sections.append("\n".join(table_lines))
+
+    if "mock_demo" in verdict.data_source_modes:
+        sections.append(
+            "> 数据来源提示：当前为内置演示模拟数据（`mock_demo`，非生产实时数据）；"
+            "生产部署请设置 `ONCALL_REQUIRE_LIVE_DATA=true` 并接入真实监控/日志端点。"
+        )
+
+    steps = [step.strip() for step in verdict.remediation_steps if isinstance(step, str) and step.strip()]
+    if steps:
+        ordered = "\n".join(f"{idx}. {step}" for idx, step in enumerate(steps, start=1))
+        sections.append("## 建议处置（只读模式，未执行变更）\n\n" + ordered)
+
+    if verdict.explanation.strip():
+        sections.append("## 详细取证与分析\n\n" + verdict.explanation.strip())
+
+    if verdict.next_check.strip():
+        sections.append("## 后续核验\n\n" + verdict.next_check.strip())
+
+    return "\n\n".join(sections)

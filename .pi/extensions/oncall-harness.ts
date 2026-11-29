@@ -233,7 +233,22 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
       fault_type: Type.String({ maxLength: 128 }),
       alert_id: Type.String({ maxLength: 128 }),
       evidence_ids: Type.Array(Type.String({ maxLength: 256 }), { maxItems: 12 }),
-      explanation: Type.String({ maxLength: 3000, description: "Observed facts, impact path, and suggested checks." }),
+      summary: Type.Optional(
+        Type.String({
+          maxLength: 600,
+          description: "1-2 plain Chinese sentences explaining what broke, root cause, and business impact for quick reading.",
+        }),
+      ),
+      remediation_steps: Type.Optional(
+        Type.Array(Type.String({ maxLength: 300 }), {
+          maxItems: 6,
+          description: "Ordered approval-gated action items (mitigate first, fix root cause second).",
+        }),
+      ),
+      explanation: Type.String({
+        maxLength: 3000,
+        description: "Concise Markdown bullets (metrics, logs/traces, blast radius/exclusions, and recovery criteria) with EV-x refs.",
+      }),
       next_check: Type.String({ maxLength: 1000 }),
     }),
     async execute() {

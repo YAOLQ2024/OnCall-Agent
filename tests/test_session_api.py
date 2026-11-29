@@ -154,6 +154,159 @@ def test_all_chat_routes_persist_final_answer(integrated_app, mode, prefix):
             assert saver.get_tuple({"configurable": {"thread_id": checkpoint_thread_id("sre_alice", sid, worker)}}) is None
 
 
+def test_pi_activity_previews_survive_history_with_credentials_redacted(integrated_app, monkeypatch):
+    app, db, _, _, service = integrated_app
+    from app.config import config
+
+    monkeypatch.setattr(config, "llm_api_key", "local-private-marker")
+    original_run = service.pi_runner.stream_run
+
+    async def run_with_activity(prompt, workspace, cfg):
+        yield PiStreamEvent(type="text_delta", message="先检查服务是否有错误日志。")
+        args = {"command": "head artifacts/service.log", "api_key": "another-private-marker"}
+        yield PiStreamEvent(type="tool_start", data={"tool_call_id": "read-1", "tool_name": "bash", "args": args})
+        yield PiStreamEvent(type="tool_end", data={
+            "tool_call_id": "read-1", "tool_name": "bash", "args": args, "duration_ms": 19,
+            "output_preview": "line 1: HTTP 503, Authorization: Bearer local-private-marker",
+        })
+        async for event in original_run(prompt, workspace, cfg):
+            yield event
+
+    monkeypatch.setattr(service.pi_runner, "stream_run", run_with_activity)
+    with TestClient(app) as client:
+        client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
+        response = client.post("/api/chat_stream", json={"Id": "activity-1", "Question": "aiops status"})
+        stream = events(response)
+        assert "private-marker" not in response.text
+        streamed = [event["data"] for event in stream if event["type"] == "aiops_progress"]
+        assert any(event.get("stage") == "assistant_progress" for event in streamed)
+        assert any(event["type"] == "tool_start" and event["tool_call_id"] == "read-1" for event in streamed)
+        detail = client.get("/api/sessions/activity-1")
+        assert "private-marker" not in detail.text
+        trace = detail.json()["data"]["messages"][-1]["execution_trace"]
+        step = next(event["data"] for event in trace if event["data"].get("tool_call_id") == "read-1")
+        assert step["type"] == "step_complete" and step["duration_ms"] == 19
+        assert step["command_preview"] == "head artifacts/service.log"
+        assert "HTTP 503" in step["result_preview"] and "[redacted]" in step["result_preview"]
+
+        db.record_message("old-activity", "assistant", "historical report", "sre_alice", execution_trace=[
+            {"type": "aiops_progress", "data": {"type": "step_complete", "result_preview": "password: old-secret"}},
+        ])
+        old_detail = client.get("/api/sessions/old-activity")
+        assert old_detail.status_code == 200 and "old-secret" not in old_detail.text
+
+
+@pytest.mark.asyncio
+async def test_rag_tool_activity_joins_streamed_args_and_redacts_results(integrated_app, monkeypatch):
+    from langchain_core.messages import ToolMessage
+
+    _, _, _, rag, _ = integrated_app
+
+    class Graph:
+        async def astream(self, **kwargs):
+            for name, call_id, args in (
+                ("query_cpu", "cpu-1", ""),
+                (None, None, '{"service":"payment","access_token":'),
+                (None, None, '"private-value"}'),
+            ):
+                yield AIMessageChunk(content="", id="turn-1", tool_call_chunks=[
+                    {"id": call_id, "index": 0, "name": name, "args": args},
+                ]), {}
+            yield ToolMessage(content="CPU 92%; password=hidden-value", name="query_cpu", tool_call_id="cpu-1"), {}
+            yield AIMessageChunk(content="Checked.", id="turn-2"), {}
+
+    monkeypatch.setattr(rag, "_initialize_agent", AsyncMock(return_value=Graph()))
+    stream = [event async for event in rag.query_stream("CPU check", "rag-tool-activity")]
+    start, finish = [event["data"] for event in stream if event["type"] == "tool_call"]
+    assert start["tool_call_id"] == finish["tool_call_id"] == "cpu-1"
+    assert '"service": "payment"' in finish["args_preview"]
+    assert "CPU 92%" in finish["result_preview"]
+    assert "[redacted]" in finish["args_preview"] and "private-value" not in finish["args_preview"]
+    assert "[redacted]" in finish["result_preview"] and "hidden-value" not in finish["result_preview"]
+
+
+def test_stream_model_selection_is_validated_and_scoped(integrated_app, monkeypatch):
+    from app.config import config
+    from app.core.llm_factory import llm_factory
+    from app.services import rag_agent_service as rag_module
+
+    app, db, _, _, service = integrated_app
+    monkeypatch.setattr(config, "qwen_chat_model", "qwen4-max")
+    monkeypatch.setattr(config, "qwen_api_key", "qwen-test-key")
+    monkeypatch.setattr(config, "deepseek_api_key", "deepseek-test-key")
+    models = []
+    light_models = []
+    pi_configs = []
+    run_pi = service.pi_runner.stream_run
+
+    def selected_model(generation):
+        models.append((generation.model, generation.level))
+        return SessionModel()
+
+    def light_model(**options):
+        light_models.append(options)
+        return SessionModel()
+
+    async def selected_pi(prompt, workspace, cfg):
+        pi_configs.append((cfg.model, cfg.thinking_level, cfg.provider))
+        async for event in run_pi(prompt, workspace, cfg):
+            yield event
+
+    monkeypatch.setattr(llm_factory, "create_chat_model", light_model)
+    monkeypatch.setattr(rag_module, "create_generation_model", selected_model)
+    monkeypatch.setattr(service.pi_runner, "stream_run", selected_pi)
+
+    with TestClient(app) as client:
+        assert client.get("/api/chat/models").status_code == 401
+        client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
+        catalog = client.get("/api/chat/models")
+        assert catalog.status_code == 200
+        assert {model["id"] for model in catalog.json()["models"] if model["available"]} == {
+            "qwen4-max", "deepseek-flash",
+        }
+        assert "test-key" not in catalog.text
+        for selection in (
+            {"model_id": "unregistered", "reasoning_effort": "high"},
+            {"model_id": "deepseek-flash", "reasoning_effort": "medium"},
+            {"reasoning_effort": "high"},
+        ):
+            response = client.post("/api/chat_stream", json={"Id": "invalid-model", "Question": "rag", **selection})
+            assert response.status_code == 422, response.text
+        assert not db.get_messages("invalid-model", "sre_alice")
+
+        for model in ("deepseek-flash", "unregistered"):
+            stream = events(client.post("/api/chat_stream", json={
+                "Id": f"light-{model}", "Question": "chat semantic route",
+                "model_id": model, "reasoning_effort": "max",
+            }))
+            assert stream[0]["data"]["intent"] == "general_chat"
+            assert stream[-1]["type"] == "done"
+        assert client.post("/api/chat", json={"Id": "light-legacy", "Question": "chat legacy"}).status_code == 200
+
+        user_turns = [
+            ("rag", "qwen4-max", "xhigh"),
+            ("aiops", "deepseek-flash", "max"),
+            ("aiops", "qwen4-max", "off"),
+        ]
+        for index, (question, model, effort) in enumerate(user_turns):
+            response = client.post("/api/chat_stream", json={
+                "Id": f"model-choice-{index}", "Question": question, "model_id": model, "reasoning_effort": effort,
+            })
+            assert events(response)[-1]["type"] == "done"
+        assert events(client.post("/api/chat_stream", json={"Id": "auto-pi", "Question": "aiops"}))[-1]["type"] == "done"
+
+    assert models == [("qwen4-max", "xhigh")]
+    assert light_models == [{
+        "model": "qwen3.8-omni-flash", "temperature": 0.7, "streaming": True,
+        "extra_body": {"reasoning_effort": "none"},
+    }] * 3
+    assert pi_configs == [
+        ("deepseek-flash", "max", "oncall-deepseek"),
+        ("qwen4-max", "off", "oncall-qwen"),
+        (config.effective_pi_model, None, config.pi_provider_name),
+    ]
+
+
 @pytest.mark.parametrize("mode", ["chat", "chat_stream"])
 def test_rag_resume_after_agent_rebuild(integrated_app, monkeypatch, mode):
     app, db, saver, rag, service = integrated_app

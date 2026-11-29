@@ -27,6 +27,7 @@ from app.agent.pi_harness.models import (
 )
 from app.agent.pi_harness.sandbox import SandboxWorkspace, sanitize_pi_session_id
 from app.config import config
+from app.utils.trace_preview import trace_preview
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _BLOCK_CODE_RE = re.compile(
@@ -171,6 +172,9 @@ class PiRpcRunner:
             cfg.model,
         ]
 
+        if cfg.thinking_level is not None:
+            cmd.extend(["--thinking", cfg.thinking_level])
+
         if cfg.session_id:
             session_dir = Path(cfg.session_dir or (self.repo_root / "data" / "sandboxes" / "pi_sessions"))
             if not session_dir.is_absolute():
@@ -265,13 +269,14 @@ class PiRpcRunner:
             model_id=cfg.model,
             api_base=api_base,
             api_key_env_var="LLM_API_KEY",
+            thinking_format=cfg.thinking_format,
         )
 
         env = sandbox.build_sanitized_env(
             agent_dir=staged_agent_dir,
-            llm_api_key=config.llm_api_key or active_api_key,
-            qwen_api_key=config.qwen_api_key,
-            deepseek_api_key=config.deepseek_api_key or config.llm_api_key,
+            llm_api_key=active_api_key if cfg.thinking_format else config.llm_api_key or active_api_key,
+            qwen_api_key="" if cfg.thinking_format else config.qwen_api_key,
+            deepseek_api_key="" if cfg.thinking_format else config.deepseek_api_key or config.llm_api_key,
             max_steps=cfg.max_steps,
             max_tokens=cfg.max_tokens,
             max_wall_seconds=cfg.max_wall_seconds,
@@ -474,7 +479,10 @@ class PiRpcRunner:
                     yield PiStreamEvent(
                         type="tool_end",
                         message=f"工具 {t_name} 执行完成",
-                        data=trace.model_dump(exclude={"evidence"}),
+                        data={
+                            **trace.model_dump(exclude={"evidence"}),
+                            "result_preview": trace_preview(out_text),
+                        },
                     )
                     continue
 

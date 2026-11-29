@@ -12,6 +12,8 @@ class PiHarnessConfig(BaseModel):
 
     provider: str = "openai-compat"
     model: str = "deepseek-flash"
+    thinking_level: Literal["off", "low", "medium", "high", "xhigh", "max"] | None = None
+    thinking_format: Literal["qwen", "deepseek"] | None = None
     max_steps: int = Field(default=15, ge=1, le=50)
     max_tokens: int = Field(default=150_000, ge=1000, le=500_000)
     max_wall_seconds: float = Field(default=120.0, gt=1, le=600)

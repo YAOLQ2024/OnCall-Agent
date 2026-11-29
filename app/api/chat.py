@@ -10,11 +10,12 @@ from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from app.agent.compactor import estimate_message_tokens
 from app.config import config
-from app.core.llm_factory import model_error_message
-from app.models.request import ChatRequest, ClearRequest
+from app.core.llm_factory import create_light_chat_model, model_error_message
+from app.models.chat_generation import generation_catalog, resolve_generation
+from app.models.request import ChatRequest, ClearRequest, StreamingChatRequest
 from app.models.response import SessionInfoResponse, ApiResponse
 from app.services.rag_agent_service import rag_agent_service
-from app.agent.supervisor import supervisor_router, IntentType, PURE_GREETING_PATTERN
+from app.agent.supervisor import supervisor_router, IntentType
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
 from app.models.memory_runtime import MemoryRunContext, memory_data_messages, memory_policy
@@ -81,6 +82,7 @@ async def chat(request: ChatRequest, uid: CurrentUser):
         )
 
         # 2. 依据路由决策分发至对应下游 Worker
+        verdict = None
         if route_decision.intent == IntentType.AIOPS_DIAGNOSIS:
             from app.services.aiops_service import aiops_service
             answer = "【AIOps 线上故障排查已介入】\n"
@@ -97,11 +99,11 @@ async def chat(request: ChatRequest, uid: CurrentUser):
                     })
                 if event.get("type") == "complete":
                     answer = event.get("response", answer)
-                elif event.get("type") in {"plan", "step_complete"}:
+                    verdict = event.get("verdict")
+                elif event.get("type") in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
                     execution_trace.append({"type": "aiops_progress", "data": event})
-        elif route_decision.intent == IntentType.GENERAL_CHAT and PURE_GREETING_PATTERN.match(request.question.strip()):
-            from app.core.llm_factory import llm_factory
-            model = llm_factory.create_chat_model(temperature=0.7, streaming=False)
+        elif route_decision.intent == IntentType.GENERAL_CHAT:
+            model = create_light_chat_model()
             resp = await model.ainvoke(general_chat_messages(request.id, uid, memory))
             answer = str(resp.content)
         else:
@@ -125,6 +127,7 @@ async def chat(request: ChatRequest, uid: CurrentUser):
                 "answer": answer,
                 "route": route_data,
                 "execution_trace": execution_trace,
+                **({"diagnosis": {"verdict": verdict}} if verdict else {}),
                 **({"memory": memory.public()} if memory else {}),
                 **jobs,
                 "errorMessage": None
@@ -145,11 +148,26 @@ async def chat(request: ChatRequest, uid: CurrentUser):
         })
 
 
+@router.get("/chat/models")
+async def chat_models(uid: CurrentUser):
+    return generation_catalog()
+
+
 @router.post("/chat_stream")
 @guard_session
-async def chat_stream(request: ChatRequest, uid: CurrentUser):
-    ensure_session(request.id, uid)
+async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
     """流式对话接口（基于 Supervisor 路由 + SSE，先推送 route 事件）"""
+    cached_route = None
+    try:
+        generation = resolve_generation(request.model_id, request.reasoning_effort)
+    except ValueError as error:
+        # Model availability matters only for the workers that honor the selection.
+        cached_route = await supervisor_router.route(request.question)
+        if cached_route.intent != IntentType.GENERAL_CHAT:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        generation = None
+    ensure_session(request.id, uid)
+    generation_options = {"generation": generation} if generation is not None else {}
     logger.info(f"[会话 {request.id}] 收到流式对话请求: {request.question}")
 
     async def event_generator():
@@ -164,7 +182,7 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
                                                 execution_trace=execution_trace)
 
             # 1. 任务主管路由决策 (1+2+3 漏斗分流)
-            route_decision = await supervisor_router.route(request.question)
+            route_decision = cached_route or await supervisor_router.route(request.question)
             logger.info(
                 f"[会话 {request.id}] Supervisor 流式路由决策: {route_decision.intent.value} "
                 f"(来源: {route_decision.source}, 耗时: {route_decision.latency_ms}ms)"
@@ -191,7 +209,10 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
             if route_decision.intent == IntentType.AIOPS_DIAGNOSIS:
                 from app.services.aiops_service import aiops_service
                 final_answer = ""
-                async for event in aiops_service.execute(request.question, session_id=request.id, user_id=uid, memory_context=memory):
+                verdict = None
+                async for event in aiops_service.execute(
+                    request.question, session_id=request.id, user_id=uid, memory_context=memory, **generation_options,
+                ):
                     ev_type = event.get("type", "step")
                     if ev_type == "error":
                         yield {
@@ -204,9 +225,10 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
                         return
                     if ev_type == "complete":
                         final_answer = event.get("response", "")
-                    elif ev_type in {"plan", "step_complete", "status"}:
+                        verdict = event.get("verdict")
+                    elif ev_type in {"plan", "tool_start", "step_complete", "status"}:
                         progress_event = {"type": "aiops_progress", "data": event}
-                        if ev_type != "status":
+                        if ev_type in {"plan", "step_complete"} or event.get("stage") in {"harness_blocked", "assistant_progress"}:
                             execution_trace.append(progress_event)
                         yield {
                             "event": "message",
@@ -217,13 +239,15 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
                     "event": "message",
                     "data": json.dumps({
                         "type": "done",
-                        "data": {"answer": final_answer, "tool_calls": [], **jobs}
+                        "data": {
+                            "answer": final_answer, "tool_calls": [], **jobs,
+                            **({"diagnosis": {"verdict": verdict}} if verdict else {}),
+                        }
                     }, ensure_ascii=False)
                 }
 
-            elif route_decision.intent == IntentType.GENERAL_CHAT and PURE_GREETING_PATTERN.match(request.question.strip()):
-                from app.core.llm_factory import llm_factory
-                model = llm_factory.create_chat_model(temperature=0.7, streaming=True)
+            elif route_decision.intent == IntentType.GENERAL_CHAT:
+                model = create_light_chat_model()
                 full_text = ""
                 async for chunk in model.astream(general_chat_messages(request.id, uid, memory)):
                     if chunk.content:
@@ -246,7 +270,9 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
 
             else:
                 rag_full_answer = ""
-                async for chunk in rag_agent_service.query_stream(request.question, session_id=request.id, user_id=uid, memory_context=memory):
+                async for chunk in rag_agent_service.query_stream(
+                    request.question, session_id=request.id, user_id=uid, memory_context=memory, **generation_options,
+                ):
                     chunk_type = chunk.get("type", "unknown")
                     chunk_data = chunk.get("data", None)
 
@@ -264,6 +290,8 @@ async def chat_stream(request: ChatRequest, uid: CurrentUser):
                         execution_trace.append({"type": "tool_call", "data": {
                             "tool": tool_data.get("tool"), "status": tool_data.get("status"),
                             "query": tool_data.get("query"), "details": tool_data.get("details"),
+                            "tool_call_id": tool_data.get("tool_call_id"), "args_preview": tool_data.get("args_preview"),
+                            "result_preview": tool_data.get("result_preview"), "is_error": tool_data.get("is_error"),
                         }})
                         yield {
                             "event": "message",

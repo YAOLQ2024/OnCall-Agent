@@ -66,7 +66,7 @@ test('history restores roles and full text from the server', async () => {
     };
     await app.loadChatHistory('saved');
     assert.deepEqual(rendered, [['user', 'question'], ['assistant', 'report']]);
-    assert.deepEqual(rows, ['🎯 任务路由', '执行计划']);
+    assert.deepEqual(rows, ['任务路由', '执行计划']);
     assert.equal(app.currentChatHistory.length, 2);
 });
 
@@ -138,6 +138,108 @@ test('AIOps SSE keeps plans and step progress in the accordion and displays the 
     assert.deepEqual(rows[1], ['步骤结束', 'Read logs']);
     assert.equal(completedRows, 2);
     assert.equal(answer, 'final persisted report');
+});
+
+function safeTextElement() {
+    return {
+        children: [],
+        textContent: '',
+        get innerHTML() {
+            return this.textContent.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        },
+        appendChild(node) { this.children.push(node); },
+    };
+}
+
+test('history replay escapes Pi step names, blocked reasons and artifact paths', () => {
+    const {app, context} = appFixture();
+    context.document.createElement = safeTextElement;
+    app.updateThoughtSummary = () => {};
+    const rows = [];
+    app.addThoughtStep = (_container, style, label, text) => rows.push({style, label, text});
+    app.renderExecutionEvent({}, {type: 'aiops_progress', data: {
+        type: 'step_complete', current_step: '<b>read</b>',
+        blocked_code: 'HIGH_RISK_BLOCKED<img src=x onerror=alert(1)>',
+        offloaded_artifact: 'artifacts/<svg onload=alert(1)>.log',
+    }});
+    app.renderExecutionEvent({}, {type: 'aiops_progress', data: {
+        type: 'status', stage: 'harness_blocked', blocked: {reason: '<script>unsafe()</script>'},
+    }});
+    assert.match(rows[0].text, /&lt;b&gt;read&lt;\/b&gt;/);
+    assert.match(rows[0].text, /badge-harness-blocked">已拦截: HIGH_RISK_BLOCKED&lt;img/);
+    assert.match(rows[0].text, /badge-step">大日志已落盘: artifacts\/&lt;svg/);
+    assert.equal(rows[1].text, '&lt;script&gt;unsafe()&lt;/script&gt;');
+    assert.doesNotMatch(rows.map(row => row.text).join(''), /<(?:img|svg|script)\b/);
+});
+
+test('structured verdict badges are inserted above the report with fixed labels and styles', () => {
+    const {app, context} = appFixture();
+    context.document.createElement = safeTextElement;
+    const report = {};
+    const rows = [];
+    const wrapper = {
+        querySelector(selector) { return selector === '.message-content' ? report : null; },
+        insertBefore(row, target) { assert.equal(target, report); rows.push(row); },
+    };
+    const message = {querySelector: () => wrapper};
+    for (const level of ['confirmed', 'suspected', 'insufficient_evidence']) {
+        app.renderAIOpsVerdict(message, {level, data_source_modes: ['mock_demo', '<img src=x>']});
+    }
+    app.renderAIOpsVerdict(message, {level: '<svg>', data_source_modes: []});
+    assert.deepEqual(rows.map(row => row.children.map(tag => tag.textContent)), [
+        ['已确认', '演示模拟数据'], ['疑似', '演示模拟数据'], ['证据不足', '演示模拟数据'],
+    ]);
+    assert.deepEqual(rows.map(row => row.children[0].className), [
+        'step-badge badge-done', 'step-badge badge-tool', 'step-badge badge-harness-insufficient',
+    ]);
+});
+
+test('standalone AIOps SSE shows blocked steps and both complete and partial verdicts', async () => {
+    const {app, context} = appFixture();
+    const rows = [];
+    const terminals = [];
+    const verdicts = [];
+    const loadingMessage = {};
+    app.createThoughtContainer = () => ({});
+    app.renderAIOpsProgress = (_container, event) => { rows.push({...event}); return 1; };
+    app.completeThoughtAccordion = () => {};
+    app.updateThoughtSummary = () => {};
+    app.updateAIOpsStreamContent = () => {};
+    app.updateAIOpsMessage = (_element, content, _details, save) => { terminals.push({content, save}); };
+    app.renderAIOpsVerdict = (element, verdict) => {
+        assert.equal(element, loadingMessage);
+        verdicts.push(verdict.level);
+    };
+    const events = [
+        {type: 'status', stage: 'harness_blocked', message: '只读规则拦截'},
+        {type: 'step_complete', current_step: 'read', offloaded_artifact: 'artifacts/request.log'},
+    ];
+    const response = items => new Response(items.map(data => 'data: ' + JSON.stringify(data)).join('\r\n\r\n'));
+    context.fetch = async () => response([...events, {
+        type: 'complete', diagnosis: {report: 'final', verdict: {level: 'confirmed'}},
+    }]);
+    await app.sendAIOpsRequest(loadingMessage);
+    context.fetch = async () => response([{
+        type: 'error', message: '超时', diagnosis: {report: 'partial', verdict: {level: 'insufficient_evidence'}},
+    }]);
+    await app.sendAIOpsRequest(loadingMessage);
+    assert.deepEqual(rows, events);
+    assert.deepEqual(verdicts, ['confirmed', 'insufficient_evidence']);
+    assert.deepEqual(terminals, [{content: 'final', save: true}, {content: 'partial\n\n**运行中断：** 超时', save: false}]);
+});
+
+test('report Markdown escapes raw HTML and suppresses executable URL schemes', () => {
+    const {app, context} = appFixture();
+    context.URL = URL;
+    context.window = {location: {href: 'https://test.invalid/'}};
+    context.document.createElement = safeTextElement;
+    context.marked = {
+        Renderer: class {},
+        parse: (_content, {renderer}) => renderer.html('<img src=x onerror=alert(1)>') +
+            renderer.link('javascript:alert(1)', 'unsafe', 'ordinary link label'),
+    };
+    const html = app.renderMarkdown('# report');
+    assert.equal(html, '&lt;img src=x onerror=alert(1)&gt;ordinary link label');
 });
 
 test('session ID generation also works on plain HTTP origins without randomUUID', () => {
@@ -265,4 +367,91 @@ test('authFetch preserves Headers instances and adds the Bearer token', async ()
     await app.authFetch('/api/sessions', {headers: new Headers({'X-Test': 'preserved'})});
     assert.equal(received.get('X-Test'), 'preserved');
     assert.equal(received.get('Authorization'), 'Bearer test-token');
+});
+
+function domTreeNode(tag = 'div') {
+    return {
+        tagName: String(tag).toUpperCase(),
+        className: '',
+        children: [],
+        textContent: '',
+        appendChild(node) { this.children.push(node); },
+        replaceChildren(...nodes) { this.children = [...nodes]; },
+    };
+}
+
+function collectText(node) {
+    return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
+}
+
+function hasInnerHtml(node) {
+    if (Object.hasOwn(node, 'innerHTML')) return true;
+    return (node.children || []).some(hasInnerHtml);
+}
+
+test('loadWebhookEvents renders events safely without innerHTML and escapes XSS payloads', async () => {
+    const {app, context} = appFixture();
+    context.document.createElement = tag => domTreeNode(tag);
+    app.webhookEventsStatus = {dataset: {}, textContent: ''};
+    app.webhookEventsList = domTreeNode('div');
+    app.refreshWebhookEventsBtn = {disabled: false};
+    context.fetch = async (url) => {
+        assert.equal(url, '/api/webhooks/events');
+        return new Response(JSON.stringify({
+            code: 200,
+            data: {
+                events: [{
+                    event_id: 'evt-1',
+                    source: 'alertmanager',
+                    session_id: 'webhook_<img src=x onerror=alert(1)>',
+                    alert_name: '<script>alert(1)</script>HighErrorRate',
+                    service_name: 'payment-<svg onload=alert(1)>',
+                    severity: 'critical',
+                    status: 'completed',
+                    verdict_level: 'confirmed',
+                    notify_status: 'sent',
+                    created_at: '2026-11-28T10:00:00Z',
+                    report_preview: '根因：<img src=x onerror=alert(1)>',
+                    error_message: '<b>err</b>',
+                }],
+            },
+        }));
+    };
+    await app.loadWebhookEvents();
+    assert.equal(app.webhookEventsStatus.dataset.state, 'success');
+    assert.match(app.webhookEventsStatus.textContent, /1 条/);
+    assert.equal(app.webhookEventsList.children.length, 1);
+    assert.equal(hasInnerHtml(app.webhookEventsList), false);
+    const renderedText = collectText(app.webhookEventsList);
+    assert.match(renderedText, /Alertmanager/);
+    assert.match(renderedText, /已确认/);
+    assert.match(renderedText, /已完成/);
+    assert.match(renderedText, /<script>alert\(1\)<\/script>HighErrorRate/);
+    assert.match(renderedText, /payment-<svg onload=alert\(1\)>/);
+});
+
+test('loadWebhookEvents handles empty list and drops stale response after identity switch', async () => {
+    const {app, context} = appFixture();
+    context.document.createElement = tag => domTreeNode(tag);
+    app.webhookEventsStatus = {dataset: {}, textContent: ''};
+    app.webhookEventsList = domTreeNode('div');
+    app.refreshWebhookEventsBtn = {disabled: false};
+
+    context.fetch = async () => new Response(JSON.stringify({code: 200, data: {events: []}}));
+    await app.loadWebhookEvents();
+    assert.match(collectText(app.webhookEventsList), /暂无 Webhook 自动排障记录/);
+
+    let complete;
+    context.fetch = () => new Promise(resolve => { complete = resolve; });
+    const pending = app.loadWebhookEvents();
+    app.clearAuthState();
+    app.currentUser = {user_id: 'dev_bob'};
+    app.accessToken = 'bob-token';
+    complete(new Response(JSON.stringify({
+        code: 200,
+        data: {events: [{event_id: 'alice-secret', source: 'im', alert_name: 'Alice Private Alert'}]},
+    })));
+    await pending;
+    assert.equal(app.webhookEventsList.children.length, 0);
+    assert.equal(app.webhookEventsStatus.textContent, '尚未加载记录');
 });

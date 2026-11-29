@@ -11,17 +11,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from pydantic import BaseModel
 
 from app.storage.memory_incidents import withdraw_session_incidents
+
+WEBHOOK_BOT_ROLE = "webhook_bot"
 
 
 # 默认预设的运维与研发角色用户（默认演示密码均为 123456）
@@ -221,6 +224,31 @@ class SessionDatabaseManager:
                     trace_json TEXT NOT NULL
                 );
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    alert_name TEXT NOT NULL,
+                    service_name TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    verdict_level TEXT,
+                    report_preview TEXT NOT NULL DEFAULT '',
+                    notify_status TEXT NOT NULL DEFAULT 'pending',
+                    notify_payload_json TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (source, event_id)
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_webhook_fingerprint_created
+                ON webhook_events (fingerprint, created_at DESC)
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_webhook_created ON webhook_events (created_at DESC)")
 
             # 装载默认用户及密码指纹
             for u in DEFAULT_USERS:
@@ -277,10 +305,10 @@ class SessionDatabaseManager:
                 """
                 SELECT user_id, username, display_name, role, avatar, department, password_hash
                 FROM users
-                WHERE LOWER(username) = LOWER(?) OR LOWER(user_id) = LOWER(?)
+                WHERE role != ? AND (LOWER(username) = LOWER(?) OR LOWER(user_id) = LOWER(?))
                 LIMIT 1;
                 """,
-                (ident, ident),
+                (WEBHOOK_BOT_ROLE, ident, ident),
             )
             row = cursor.fetchone()
             if not row:
@@ -297,7 +325,10 @@ class SessionDatabaseManager:
     def list_users(self) -> List[UserProfile]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT user_id, username, display_name, role, avatar, department FROM users ORDER BY role DESC;")
+            cursor.execute(
+                "SELECT user_id, username, display_name, role, avatar, department FROM users WHERE role != ? ORDER BY role DESC",
+                (WEBHOOK_BOT_ROLE,),
+            )
             return [UserProfile(**dict(r)) for r in cursor.fetchall()]
 
     # =========================================================
@@ -349,6 +380,7 @@ class SessionDatabaseManager:
             if existing and existing["user_id"] != uid:
                 raise SessionOwnershipError("会话不存在或无权访问")
             if not existing:
+                self._validate_new_session_namespace(conn, session_id, uid)
                 cursor.execute("""
                     INSERT INTO sessions (session_id, user_id, title, created_at, updated_at, message_count)
                     VALUES (?, ?, ?, ?, ?, 0);
@@ -374,6 +406,127 @@ class SessionDatabaseManager:
     def pi_session_owners(self) -> list[tuple[str, str]]:
         with self._get_connection() as conn:
             return [(row[0], row[1]) for row in conn.execute("SELECT user_id, session_id FROM sessions")]
+
+    @staticmethod
+    def _validate_new_session_namespace(conn, session_id: str, uid: str) -> None:
+        if session_id.startswith(("im_", "webhook_")):
+            user = conn.execute("SELECT role FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if user is None or user["role"] != WEBHOOK_BOT_ROLE:
+                raise SessionOwnershipError("会话标识由 Webhook 自动化保留")
+
+    def ensure_webhook_bot(self, uid: str) -> None:
+        """Provision a service identity without a password or interactive login."""
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO users (user_id, username, display_name, role, avatar, department)
+                   VALUES (?, ?, 'OnCall Bot', ?, '', '')""",
+                (uid, uid, WEBHOOK_BOT_ROLE),
+            )
+            row = conn.execute("SELECT role FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if row["role"] != WEBHOOK_BOT_ROLE:
+                raise ValueError("Webhook bot ID belongs to an existing interactive user")
+
+    def enqueue_webhook_events(
+        self, events: list[dict[str, str]], window_seconds: int,
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        accepted, deduplicated = [], []
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = datetime.now(timezone.utc)
+            cutoff = (now - timedelta(seconds=window_seconds)).isoformat()
+            for event in events:
+                if event["source"] == "im":
+                    existing = conn.execute(
+                        "SELECT event_id, session_id FROM webhook_events WHERE source = 'im' AND event_id = ?",
+                        (event["event_id"],),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        """SELECT event_id, session_id FROM webhook_events
+                           WHERE source != 'im' AND fingerprint = ? AND created_at >= ?
+                             AND status IN ('queued', 'running', 'completed')
+                           ORDER BY created_at DESC LIMIT 1""",
+                        (event["fingerprint"], cutoff),
+                    ).fetchone()
+                if existing:
+                    deduplicated.append(dict(existing))
+                    continue
+                conn.execute(
+                    """INSERT INTO webhook_events (
+                           event_id, source, fingerprint, session_id, alert_name, service_name, severity,
+                           status, created_at, updated_at
+                       ) VALUES (
+                           :event_id, :source, :fingerprint, :session_id, :alert_name, :service_name, :severity,
+                           'queued', :now, :now
+                       )""",
+                    {**event, "now": now.isoformat()},
+                )
+                accepted.append(event)
+        return accepted, deduplicated
+
+    def start_webhook_event(self, source: str, event_id: str) -> bool:
+        with self._get_connection() as conn:
+            return conn.execute(
+                """UPDATE webhook_events SET status = 'running', updated_at = ?
+                   WHERE source = ? AND event_id = ? AND status = 'queued'""",
+                (datetime.now(timezone.utc).isoformat(), source, event_id),
+            ).rowcount == 1
+
+    def finish_webhook_event(
+        self, source: str, event_id: str, *, status: str, verdict_level: str,
+        report_preview: str, payload: dict, notify_status: str, error_message: str | None,
+        report: str = "", session_id: str = "", user_id: str = "",
+        execution_trace: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        def update(conn: sqlite3.Connection) -> bool:
+            return conn.execute(
+                """UPDATE webhook_events SET status = ?, verdict_level = ?, report_preview = ?,
+                       notify_payload_json = ?, notify_status = ?, error_message = ?, updated_at = ?
+                   WHERE source = ? AND event_id = ? AND status = 'running'""",
+                (status, verdict_level, report_preview, json.dumps(payload, ensure_ascii=False), notify_status,
+                 error_message, datetime.now(timezone.utc).isoformat(), source, event_id),
+            ).rowcount == 1
+
+        if status == "completed":
+            def after_insert(conn: sqlite3.Connection, _message_id: int) -> None:
+                if not update(conn):
+                    raise RuntimeError("Webhook event stopped before its report was saved")
+
+            self.record_message(session_id, "assistant", report, user_id, after_insert=after_insert,
+                                execution_trace=execution_trace)
+            return True
+        with self._get_connection() as conn:
+            return update(conn)
+
+    def set_webhook_notification(self, source: str, event_id: str, status: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """UPDATE webhook_events SET notify_status = ?, updated_at = ?
+                   WHERE source = ? AND event_id = ? AND notify_status = 'pending'""",
+                (status, datetime.now(timezone.utc).isoformat(), source, event_id),
+            )
+
+    def interrupt_webhook_events(self, events: list[tuple[str, str]]) -> None:
+        with self._get_connection() as conn:
+            now = datetime.now(timezone.utc).isoformat()
+            for source, event_id in events:
+                conn.execute(
+                    """UPDATE webhook_events
+                       SET status = CASE WHEN status IN ('queued', 'running') THEN 'failed' ELSE status END,
+                           error_message = CASE WHEN status IN ('queued', 'running') THEN ? ELSE error_message END,
+                           notify_status = 'interrupted', updated_at = ?
+                       WHERE source = ? AND event_id = ? AND notify_status = 'pending'""",
+                    ("服务关闭，任务已中止", now, source, event_id),
+                )
+
+    def list_webhook_events(self) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """SELECT event_id, source, fingerprint, session_id, alert_name, service_name, severity, status,
+                          verdict_level, report_preview, notify_status, error_message, created_at, updated_at
+                   FROM webhook_events ORDER BY created_at DESC, rowid DESC LIMIT 50"""
+            )
+            return [dict(row) for row in rows]
 
     def delete_session(self, session_id: str, user_id: Optional[str] = None) -> bool:
         """删除指定会话及关联的所有历史消息（级联删除）。"""
@@ -426,6 +579,7 @@ class SessionDatabaseManager:
             if row and row["user_id"] != uid:
                 raise SessionOwnershipError("会话不存在或无权访问")
             if not row:
+                self._validate_new_session_namespace(conn, session_id, uid)
                 title = preview[:25] if role == "user" else "故障排障分析"
                 cursor.execute("""
                     INSERT INTO sessions (session_id, user_id, title, created_at, updated_at, message_count, last_message_preview)
@@ -510,4 +664,4 @@ class SessionDatabaseManager:
 
 
 # 全局单例会话数据库管理器
-session_db_manager = SessionDatabaseManager()
+session_db_manager = SessionDatabaseManager(os.getenv("ONCALL_SESSION_DB_PATH") or None)

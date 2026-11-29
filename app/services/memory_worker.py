@@ -1,6 +1,7 @@
 """Lifespan-managed consumer for persisted memory jobs."""
 
 import asyncio
+import sqlite3
 
 from loguru import logger
 from openai import APIConnectionError, APIStatusError
@@ -47,13 +48,20 @@ class MemoryWorker:
 
     async def _run(self):
         while not self.stop.is_set():
+            operation = "claim"
             try:
                 job = await asyncio.to_thread(self.jobs.claim, self._kinds())
                 if job:
+                    operation = "process"
                     await self.process(job)
                     continue
+            except sqlite3.OperationalError as error:
+                logger.warning(
+                    "Memory worker SQLite error [{}] during {}: {}",
+                    getattr(error, "sqlite_errorname", "unknown"), operation, str(error),
+                )
             except Exception as error:
-                logger.warning("Memory worker loop failed: {}", type(error).__name__)
+                logger.warning("Memory worker {} failed: {}", operation, type(error).__name__)
             try:
                 await asyncio.wait_for(self.stop.wait(), timeout=0.75)
             except TimeoutError:
