@@ -169,6 +169,9 @@ def validate_diagnosis(result: PiRunResult) -> DiagnosisVerdict:
         return DiagnosisVerdict(
             level="insufficient_evidence",
             evidence_ids=[(t.evidence_id or t.tool_call_id) for t in evidence_traces][-12:],
+            data_source_modes=sorted({
+                mode for t in evidence_traces if isinstance(mode := (t.evidence or {}).get("data_source_mode"), str)
+            }),
             next_check="核对本次调查已返回的证据，再提交完整排障结论。",
         )
 
@@ -272,7 +275,7 @@ def _cell(text: str) -> str:
     return " ".join(str(text).splitlines()).replace("|", "\\|").strip()
 
 
-def render_diagnosis(verdict: DiagnosisVerdict) -> str:
+def render_diagnosis(verdict: DiagnosisVerdict, *, investigation_notes: str = "") -> str:
     sections = ["# 排障结论"]
     if verdict.summary.strip():
         sections.append(f"> **一句话结论**：{verdict.summary.strip()}")
@@ -307,6 +310,9 @@ def render_diagnosis(verdict: DiagnosisVerdict) -> str:
 
     if verdict.explanation.strip():
         sections.append("## 详细取证与分析\n\n" + verdict.explanation.strip())
+
+    if investigation_notes:
+        sections.append("## 本轮核对（未提交结构化结论）\n\n" + investigation_notes)
 
     if verdict.next_check.strip():
         sections.append("## 后续核验\n\n" + verdict.next_check.strip())

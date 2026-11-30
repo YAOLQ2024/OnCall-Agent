@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import time
 import sqlite3
@@ -22,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from pydantic import BaseModel
 
+from app.config import config
 from app.storage.memory_incidents import withdraw_session_incidents
 
 WEBHOOK_BOT_ROLE = "webhook_bot"
@@ -641,20 +641,27 @@ class SessionDatabaseManager:
                 """, (message_id, rating, now, now))
             return True
 
-    def get_messages(self, session_id: str, user_id: Optional[str] = None) -> List[ChatMessageRecord]:
-        """获取指定会话的所有持久化消息列表。"""
+    def get_messages(
+        self, session_id: str, user_id: Optional[str] = None, *, limit: int | None = None,
+    ) -> List[ChatMessageRecord]:
+        """按时间读取指定会话的所有消息，或最近一段消息。"""
         uid = user_id or self._current_user_id
+        newest_first = limit is not None
+        ordering = "ORDER BY m.id DESC LIMIT ?" if newest_first else "ORDER BY m.id ASC"
+        params = (session_id, uid, limit) if newest_first else (session_id, uid)
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT m.id, m.role, m.content, m.timestamp, m.tool_calls_json, t.trace_json, f.rating
                 FROM messages m
                 LEFT JOIN message_execution_traces t ON t.message_id = m.id
                 LEFT JOIN message_feedback f ON f.message_id = m.id
                 WHERE m.session_id = ? AND m.user_id = ?
-                ORDER BY m.id ASC;
-            """, (session_id, uid))
+                {ordering};
+            """, params)
             rows = cursor.fetchall()
+            if newest_first:
+                rows.reverse()
 
             records = []
             for r in rows:
@@ -699,4 +706,4 @@ class SessionDatabaseManager:
 
 
 # 全局单例会话数据库管理器
-session_db_manager = SessionDatabaseManager(os.getenv("ONCALL_SESSION_DB_PATH") or None)
+session_db_manager = SessionDatabaseManager(config.oncall_session_db_path or None)

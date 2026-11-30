@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+AIOpsResponseMode = Literal["status", "answer", "report"]
+
 
 class PiHarnessConfig(BaseModel):
     """单次 Pi Agent 沙盒排障运行的约束与参数。"""
@@ -29,6 +31,7 @@ class PiHarnessConfig(BaseModel):
     artifact_offload_chars: int = Field(default=4000, ge=0, le=200_000)
     session_id: str | None = None
     session_dir: str | None = None
+    system_prompt: str | None = None
     append_system_prompt: str | None = None
     tools: list[str] = Field(
         default_factory=lambda: [
@@ -75,6 +78,7 @@ class PiStreamEvent(BaseModel):
     type: Literal[
         "status",
         "text_delta",
+        "thinking",
         "report_preview",
         "turn_start",
         "turn_end",

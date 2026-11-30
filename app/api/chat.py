@@ -5,6 +5,7 @@ from app.api.session_guard import guard_session
 """
 
 import json
+from itertools import pairwise
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
@@ -15,7 +16,7 @@ from app.models.chat_generation import generation_catalog, resolve_generation
 from app.models.request import ChatRequest, ClearRequest, StreamingChatRequest
 from app.models.response import SessionInfoResponse, ApiResponse
 from app.services.rag_agent_service import rag_agent_service
-from app.agent.supervisor import supervisor_router, IntentType
+from app.agent.supervisor import supervisor_router, IntentType, SupervisorResult, is_diagnostic_followup
 from app.agent.pi_harness.models import should_save_pi_progress
 from app.storage.session_db import session_db_manager, SessionOwnershipError
 from app.api.auth import CurrentUser
@@ -36,6 +37,27 @@ def ensure_session(session_id: str, uid: str):
         session_db_manager.create_or_touch_session(session_id, user_id=uid)
     except SessionOwnershipError:
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+
+
+async def route_chat(question: str, session_id: str, uid: str) -> SupervisorResult:
+    if is_diagnostic_followup(question):
+        history = session_db_manager.get_messages(session_id, uid, limit=10)
+        for answer, prior_question in pairwise(reversed(history)):
+            if answer.role != "assistant" or prior_question.role != "user":
+                continue
+            trace = answer.execution_trace or []
+            intent = next((
+                event["data"].get("intent") for event in trace
+                if event.get("type") == "route" and isinstance(event.get("data"), dict)
+            ), None)
+            if intent == IntentType.AIOPS_DIAGNOSIS or (
+                intent is None and any(event.get("type") == "aiops_progress" for event in trace)
+            ):
+                return await supervisor_router.route(question, previous_diagnosis=True)
+            # A generic follow-up previously routed to chat may still belong to the incident.
+            if intent != IntentType.GENERAL_CHAT or not is_diagnostic_followup(prior_question.content):
+                break
+    return await supervisor_router.route(question)
 
 
 def general_chat_messages(session_id: str, uid: str, memory: MemoryRunContext | None = None):
@@ -69,7 +91,7 @@ async def chat(request: ChatRequest, uid: CurrentUser):
         logger.info(f"[会话 {request.id}] 收到快速对话请求 (用户: {uid}): {request.question}")
 
         # 1. 任务主管路由决策 (1+2+3 漏斗式分流)
-        route_decision = await supervisor_router.route(request.question)
+        route_decision = await route_chat(request.question, request.id, uid)
         route_data = route_decision.model_dump()
         execution_trace = [{"type": "route", "data": route_data}]
         logger.info(
@@ -87,7 +109,10 @@ async def chat(request: ChatRequest, uid: CurrentUser):
         if route_decision.intent == IntentType.AIOPS_DIAGNOSIS:
             from app.services.aiops_service import aiops_service
             answer = "【AIOps 线上故障排查已介入】\n"
-            async for event in aiops_service.execute(request.question, session_id=request.id, user_id=uid, memory_context=memory):
+            async for event in aiops_service.execute(
+                request.question, session_id=request.id, user_id=uid, memory_context=memory,
+                response_mode=route_decision.aiops_response,
+            ):
                 if event.get("type") == "error":
                     return JSONResponse(status_code=500, content={
                         "code": 500, "message": "error",
@@ -115,7 +140,7 @@ async def chat(request: ChatRequest, uid: CurrentUser):
 
         jobs = memory_service.save_turn(
             session_db_manager, uid, request.id, user_message_id, request.question, answer, snapshot,
-            diagnostic=route_decision.intent == IntentType.AIOPS_DIAGNOSIS,
+            diagnostic=route_decision.intent == IntentType.AIOPS_DIAGNOSIS and route_decision.aiops_response != "status",
             execution_trace=execution_trace,
         )
         logger.info(f"[会话 {request.id}] 快速对话完成并已持久化")
@@ -163,7 +188,7 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
         generation = resolve_generation(request.model_id, request.reasoning_effort)
     except ValueError as error:
         # Model availability matters only for the workers that honor the selection.
-        cached_route = await supervisor_router.route(request.question)
+        cached_route = await route_chat(request.question, request.id, uid)
         if cached_route.intent != IntentType.GENERAL_CHAT:
             raise HTTPException(status_code=422, detail=str(error)) from error
         generation = None
@@ -183,7 +208,7 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
                                                 execution_trace=execution_trace)
 
             # 1. 任务主管路由决策 (1+2+3 漏斗分流)
-            route_decision = cached_route or await supervisor_router.route(request.question)
+            route_decision = cached_route or await route_chat(request.question, request.id, uid)
             logger.info(
                 f"[会话 {request.id}] Supervisor 流式路由决策: {route_decision.intent.value} "
                 f"(来源: {route_decision.source}, 耗时: {route_decision.latency_ms}ms)"
@@ -212,7 +237,8 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
                 final_answer = ""
                 verdict = None
                 async for event in aiops_service.execute(
-                    request.question, session_id=request.id, user_id=uid, memory_context=memory, **generation_options,
+                    request.question, session_id=request.id, user_id=uid, memory_context=memory,
+                    response_mode=route_decision.aiops_response, **generation_options,
                 ):
                     ev_type = event.get("type", "step")
                     if ev_type == "error":
@@ -229,7 +255,7 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
                         verdict = event.get("verdict")
                     elif ev_type == "report_preview":
                         yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
-                    elif ev_type in {"plan", "tool_start", "step_complete", "status"}:
+                    elif ev_type in {"plan", "tool_start", "step_complete", "status", "thinking"}:
                         progress_event = {"type": "aiops_progress", "data": event}
                         if should_save_pi_progress(event):
                             execution_trace.append(progress_event)
@@ -237,7 +263,7 @@ async def chat_stream(request: StreamingChatRequest, uid: CurrentUser):
                             "event": "message",
                             "data": json.dumps(progress_event, ensure_ascii=False),
                         }
-                jobs = save(final_answer, diagnostic=True)
+                jobs = save(final_answer, diagnostic=route_decision.aiops_response != "status")
                 yield {
                     "event": "message",
                     "data": json.dumps({

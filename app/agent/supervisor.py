@@ -22,6 +22,7 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 
 from app.config import config
+from app.agent.pi_harness.models import AIOpsResponseMode
 from app.core.llm_factory import create_light_chat_model, llm_factory
 from app.services.vector_embedding_service import vector_embedding_service
 
@@ -43,6 +44,10 @@ class IntentDecision(BaseModel):
         description="用户意图分类：'knowledge_qa'（技术/概念/配置查询、以及天气/时间/Web等外部工具查询与通用问答）、'aiops_diagnosis'（线上告警/故障定位/服务异常排查）、'general_chat'（仅限纯打招呼、纯日常问候、表达感谢）"
     )
     reason: str = Field(description="简要分类依据，用于链路追踪与审计")
+    aiops_response: AIOpsResponseMode = Field(
+        default="answer",
+        description="仅查询当前状态或核验恢复为 status，明确要求生成报告或复盘为 report，其他排障为 answer。",
+    )
 
 
 class SupervisorResult(BaseModel):
@@ -52,6 +57,7 @@ class SupervisorResult(BaseModel):
     confidence: float
     reason: str
     latency_ms: float
+    aiops_response: AIOpsResponseMode = "answer"
 
 
 # ==========================================
@@ -151,6 +157,55 @@ ROUTE_EXEMPLARS: Dict[IntentType, List[str]] = {
 # ==========================================
 # 四、 统一主管调度器实现 (Supervisor)
 # ==========================================
+
+_AIOPS_BACK_REFERENCE = re.compile(
+    r"^(?:继续(?:上一轮|刚才|上次)(?:[，,。？?\s]|排查|调查|核对|$)|"
+    r"(?:上一轮|上次|刚才)(?:的)?(?:排障|排查|调查|诊断|结论|核对|定位|查到|找到))"
+)
+_AIOPS_SHORT_FOLLOWUP = re.compile(
+    r"(?:还(?:有(?:没有)?|能发现|发现)?(?:其他|别的|其它|更多|什么)?(?:问题|异常|告警|风险|原因)(?:吗|呢)?|"
+    r"(?:接下来|下一步)(?:呢|怎么(?:查|排查|处理|验证|办)|(?:查|看)什么)?|"
+    r"(?:还)?需要(?:继续排查|查什么|核实什么)(?:吗|呢)?|继续(?:查|排查)?)"
+)
+_AIOPS_STATUS_FOLLOWUP = re.compile(
+    r"(?:现在|目前|当前)?(?:怎么样(?:了)?|情况如何|状态如何|(?:是否|有没有)(?:已经?)?恢复|"
+    r"恢复(?:了吗|了没有|没有|没|了么)|还(?:在)?报错(?:吗|么)|告警(?:解除了(?:吗|么)|是否解除))"
+)
+_AIOPS_NAMED_STATUS = re.compile(
+    r"(?!(?:如何|怎么|怎样|什么|为什么))"
+    r"(?:(?:请|帮我)?(?:查(?:一下|下)?|看(?:一下|下)?|确认|核验)\s*)?"
+    r"(?:[a-z0-9][a-z0-9_.]*(?:-[a-z0-9_.]+)+|[\w.-]{1,48}(?:服务|接口|网关|数据库))\s*"
+    r"(?:的\s*)?(?:目前|当前|现在)?(?:情况(?:如何|怎么样)|(?:健康)?状态(?:如何)?|"
+    r"怎么样(?:了)?|(?:是否|有没有)(?:已经?)?恢复|恢复(?:了吗|了没有|没有|没|了么)|还(?:在)?报错(?:吗|么))",
+    re.I,
+)
+_AIOPS_REPORT_REQUEST = re.compile(
+    r"(?:生成|出具|撰写|写一份|输出|整理成|导出|给我)(?:[^。！？?]{0,40})"
+    r"(?:排障|故障|诊断|事故|值班|告警|复盘)报告|(?:按|用|以)(?:[^。！？?]{0,20})报告格式"
+    r"|(?:生成|写|整理)(?:一[份个])?(?:事故)?复盘"
+    r"|(?:生成|撰写|整理成|输出|给我|写)(?:一[份个]|个)?(?:完整|简短|正式)?报告(?:吧|给我|$)"
+)
+_AIOPS_REPORT_OPT_OUT = re.compile(r"(?:别|不用|不要|无需|不必)[^。！？?]{0,20}(?:报告|复盘)")
+_AIOPS_REPORT_TOPIC = re.compile(r"(?:排障|故障|诊断|事故|值班|告警)报告|事故复盘")
+
+
+def _requests_report(query: str) -> bool:
+    return (
+        not query.startswith(("如何", "怎么", "怎样"))
+        and not _AIOPS_REPORT_OPT_OUT.search(query)
+        and bool(_AIOPS_REPORT_REQUEST.search(query))
+    )
+
+
+def is_diagnostic_followup(query: str) -> bool:
+    core = SALUTATION_PREFIX_PATTERN.sub("", query.strip()).strip(" ？?！!。")
+    return bool(
+        _AIOPS_BACK_REFERENCE.match(core)
+        or _AIOPS_SHORT_FOLLOWUP.fullmatch(core)
+        or _AIOPS_STATUS_FOLLOWUP.fullmatch(core)
+        or _requests_report(core)
+    )
+
 
 class SupervisorRouter:
     """智能任务主管：集成规则放行、向量聚类与 LLM 仲裁"""
@@ -261,11 +316,13 @@ class SupervisorRouter:
     # ----------------------------------------------------
     # 层 3：LangGraph 原生 Supervisor LLM 结构化仲裁 (~350ms)
     # ----------------------------------------------------
-    async def _llm_arbitrate(self, query: str) -> Tuple[IntentType, float, str]:
+    async def _llm_arbitrate(self, query: str) -> Tuple[IntentType, float, str, AIOpsResponseMode]:
         prompt = (
             "作为一个智能系统的任务主管（Supervisor），请准确分析用户提问意图，严格分类为：\n"
             "- 'knowledge_qa': 知识问答、技术文档咨询、架构概念解释、参数配置查询、以及任何需要外部工具获取实时信息（如天气查询、时间查询、网页抓取等）的查询；\n"
-            "- 'aiops_diagnosis': 线上系统故障排查、服务告警处理、指标突增突降定位、服务卡死或报错定位；\n"
+            "- 'aiops_diagnosis': 查询线上服务的当前状态或恢复情况、故障排查、告警处理、异常指标或报错定位；"
+            "仅查询当前状态、指标、告警或核验恢复时，设 aiops_response=status。"
+            "明确要求写报告或复盘时设 report，其他排障（含根因定位）设 answer。结合服务名理解明显笔误。\n"
             "- 'general_chat': 仅限纯打招呼、纯问候（如'你好'、'在吗'、'早安'）、表达感谢（如'谢谢'）、以及针对助手自身名字/身份的闲聊（无具体事实、无数据、无工具查询诉求）。\n\n"
             f"用户提问：{query}"
         )
@@ -280,22 +337,39 @@ class SupervisorRouter:
             # 使用 Pydantic 结构化输出
             structured_model = model.with_structured_output(IntentDecision)
             decision: IntentDecision = await structured_model.ainvoke(prompt)
-            return IntentType(decision.intent), 0.95, f"LLM 结构化仲裁：{decision.reason}"
+            intent = IntentType(decision.intent)
+            mode = decision.aiops_response if intent == IntentType.AIOPS_DIAGNOSIS else "answer"
+            return intent, 0.95, f"LLM 结构化仲裁：{decision.reason}", mode
         except Exception as e:
             logger.error("LLM 结构化仲裁失败，保守回退知识库问答：{}", e)
-            return IntentType.KNOWLEDGE_QA, 0.50, f"仲裁异常兜底：{type(e).__name__}"
+            return IntentType.KNOWLEDGE_QA, 0.50, f"仲裁异常兜底：{type(e).__name__}", "answer"
 
     # ----------------------------------------------------
     # 主路由对外入口
     # ----------------------------------------------------
     @traceable(name="agent.supervisor", run_type="chain")
-    async def route(self, query: str) -> SupervisorResult:
+    async def route(self, query: str, *, previous_diagnosis: bool = False) -> SupervisorResult:
         """执行 1+2+3 漏斗任务路由决策"""
         start_time = time.perf_counter()
         clean_query = query.strip()
 
         # 1. 第一层：规则快速放行 (0ms)
         rule_hit = self._rule_fast_pass(clean_query)
+        core_query = SALUTATION_PREFIX_PATTERN.sub("", clean_query).strip() or clean_query
+        status_query = core_query.strip(" ？?！!。")
+        skip_report = bool(_AIOPS_REPORT_OPT_OUT.search(status_query))
+        report_requested = _requests_report(status_query)
+        mode: AIOpsResponseMode = "report" if report_requested else "answer"
+        if rule_hit is None and mode == "answer" and not NEGATION_OR_SIMULATION.search(status_query) and (
+            _AIOPS_NAMED_STATUS.fullmatch(status_query)
+            or (previous_diagnosis and _AIOPS_STATUS_FOLLOWUP.fullmatch(status_query))
+        ):
+            rule_hit = IntentType.AIOPS_DIAGNOSIS, "仅查询服务当前状态或核验恢复"
+            mode = "status"
+        if rule_hit is None and report_requested and _AIOPS_REPORT_TOPIC.search(status_query):
+            rule_hit = IntentType.AIOPS_DIAGNOSIS, "明确要求运维报告或复盘"
+        if rule_hit is None and previous_diagnosis and is_diagnostic_followup(clean_query):
+            rule_hit = IntentType.AIOPS_DIAGNOSIS, "依据本会话上一轮排障，继续处理追问"
         if rule_hit:
             intent, reason = rule_hit
             latency = (time.perf_counter() - start_time) * 1000
@@ -304,11 +378,9 @@ class SupervisorRouter:
                 source="rule_fast_pass",
                 confidence=1.0,
                 reason=reason,
-                latency_ms=round(latency, 2)
+                latency_ms=round(latency, 2),
+                aiops_response=mode if intent == IntentType.AIOPS_DIAGNOSIS else "answer",
             )
-
-        # 剥离前缀后的有效业务句子（用于第二层向量计算，减少问候噪音对余弦相似度的稀释）
-        core_query = SALUTATION_PREFIX_PATTERN.sub("", clean_query).strip() or clean_query
 
         # 2. 第二层：语义向量路由 (~40ms)
         semantic_hit = self._semantic_route(core_query)
@@ -320,18 +392,24 @@ class SupervisorRouter:
                 source="semantic_router",
                 confidence=score,
                 reason=reason,
-                latency_ms=round(latency, 2)
+                latency_ms=round(latency, 2),
+                aiops_response=mode if intent == IntentType.AIOPS_DIAGNOSIS else "answer",
             )
 
         # 3. 第三层：LLM 结构化兜底仲裁 (~350ms，传递完整 query 保持上下文自然度)
-        intent, score, reason = await self._llm_arbitrate(clean_query)
+        intent, score, reason, inferred_mode = await self._llm_arbitrate(clean_query)
+        if intent == IntentType.AIOPS_DIAGNOSIS and report_requested:
+            inferred_mode = "report"
+        elif skip_report and inferred_mode == "report":
+            inferred_mode = "answer"
         latency = (time.perf_counter() - start_time) * 1000
         return SupervisorResult(
             intent=intent,
             source="llm_supervisor",
             confidence=score,
             reason=reason,
-            latency_ms=round(latency, 2)
+            latency_ms=round(latency, 2),
+            aiops_response=inferred_mode,
         )
 
 

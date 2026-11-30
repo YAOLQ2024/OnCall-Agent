@@ -1100,7 +1100,7 @@ class OnCallAegntApp {
         this.chatHistoryList.innerHTML = '';
 
         if (!this.chatHistories || this.chatHistories.length === 0) {
-            this.chatHistoryList.innerHTML = '<div style="padding: 12px; font-size: 12px; color: #80868b; text-align: center;">暂无历史排障记录</div>';
+            this.chatHistoryList.innerHTML = '<div style="padding: 12px; font-size: 12px; color: var(--text-muted); text-align: center;">暂无历史排障记录</div>';
             return;
         }
 
@@ -1522,6 +1522,7 @@ class OnCallAegntApp {
                     }
                 }
             } finally {
+                this.finishPiThinking(thoughtContainer);
                 // 确保在流关闭或中断时也触发优雅折叠
                 if (thoughtContainer && thoughtContainer.hasAttribute('open') && fullResponse) {
                     this.completeThoughtAccordion(thoughtContainer, thoughtStepCount, streamStartTime);
@@ -1615,6 +1616,7 @@ class OnCallAegntApp {
         details.className = 'activity-tool-group activity-pi-round';
         const summary = document.createElement('summary');
         summary.className = 'activity-tool-group-summary';
+        summary.addEventListener('click', () => { delete details.dataset.openedForThinking; });
         const number = document.createElement('span');
         number.className = 'activity-round-number';
         number.textContent = `第${turnIndex}轮`;
@@ -1632,9 +1634,66 @@ class OnCallAegntApp {
         details.append(summary, note, list);
         steps.appendChild(details);
 
-        const round = {details, title, count, note, list, labels: new Set()};
+        const round = {details, title, count, note, list, labels: new Set(), toolCount: 0};
         rounds.set(turnIndex, round);
         return round;
+    }
+
+    renderPiThinking(container, event) {
+        const steps = container?.querySelector('.agent-thought-steps');
+        if (!steps) return;
+        const viewport = this.chatViewport;
+        const followOutput = viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 72;
+        const key = `${event.turn_index ?? ''}:${event.block_index}`;
+        const blocks = container.activePiThinking ??= new Map();
+        let block = blocks.get(key);
+        if (!block) {
+            if (event.phase === 'end' && !event.text) return;
+            const round = this.getPiActivityRound(container, event.turn_index);
+            const details = document.createElement('details');
+            details.className = 'activity-tool-group pi-thinking';
+            details.open = true;
+            const summary = document.createElement('summary');
+            summary.className = 'activity-tool-group-summary';
+            summary.textContent = '模型思考中…';
+            const body = document.createElement('div');
+            body.className = 'pi-thinking-text';
+            const text = document.createTextNode('');
+            body.append(text);
+            details.append(summary, body);
+            (round?.list ?? steps).append(details);
+            if (round && !round.details.open) {
+                round.details.dataset.openedForThinking = '';
+                round.details.open = true;
+            }
+            container.open = true;
+            block = {details, summary, text};
+            blocks.set(key, block);
+        }
+
+        if (event.phase === 'delta' && event.text) {
+            block.text.appendData(event.text);
+            if (followOutput && container.open && block.details.open) this.scrollToBottom();
+        } else if (event.phase === 'end') {
+            if (event.text && event.text !== block.text.data) block.text.data = event.text;
+            this.finishPiThinking(container, key);
+        }
+    }
+
+    finishPiThinking(container, blockKey = null) {
+        const blocks = container?.activePiThinking;
+        if (!blocks) return;
+        for (const key of blockKey === null ? blocks.keys() : [blockKey]) {
+            const block = blocks.get(key);
+            if (!block) continue;
+            if (block.text.length) {
+                block.summary.textContent = '模型思考';
+                block.details.open = false;
+            } else {
+                block.details.remove();
+            }
+            blocks.delete(key);
+        }
     }
 
     renderToolActivity(container, event) {
@@ -1675,7 +1734,8 @@ class OnCallAegntApp {
                 round.labels.add(PI_TOOL_LABELS.get(name) || name || '工具调用');
                 round.title.textContent = Array.from(round.labels).slice(0, 3).join('、');
                 if (round.labels.size > 3) round.title.textContent += '…';
-                round.count.textContent = `${list.childElementCount} 次工具`;
+                round.toolCount += 1;
+                round.count.textContent = `${round.toolCount} 次工具`;
             } else {
                 group.querySelector('.activity-tool-count').textContent = `工具调用 · ${list.childElementCount} 次`;
             }
@@ -1756,7 +1816,7 @@ class OnCallAegntApp {
                 const reason = data.reason ? ` · ${this.escapeHtml(data.reason)}` : '';
                 const latency = Number.isFinite(data.latency_ms) ? `${data.latency_ms}ms` : '';
                 this.addThoughtStep(container, 'badge-route', '任务路由',
-                    `<strong>${source}</strong> → 分流至【${intent}】<span style="color:#64748b;">${reason}</span>`, latency);
+                    `<strong>${source}</strong> → 分流至【${intent}】<span style="color: var(--text-muted);">${reason}</span>`, latency);
                 this.updateThoughtSummary(container, `正在处理 · ${intent}...`);
                 break;
             }
@@ -1770,7 +1830,7 @@ class OnCallAegntApp {
                 const tool = data.tool || 'system_tool';
                 const status = data.status || '执行中';
                 const query = data.query ? ` · <code>${this.escapeHtml(data.query)}</code>` : '';
-                const details = data.details ? ` <span style="color:#64748b;">(${this.escapeHtml(data.details)})</span>` : '';
+                const details = data.details ? ` <span style="color: var(--text-muted);">(${this.escapeHtml(data.details)})</span>` : '';
 
                 if (tool === 'search_web') {
                     this.addThoughtStep(container, 'badge-step', '🌐 联网搜索',
@@ -1794,7 +1854,7 @@ class OnCallAegntApp {
             case 'search_results': {
                 const count = Number.isFinite(data.count) && data.count ? `已召回 ${data.count} 条相关内部文档分片` : '父子文档切片与 SOP 召回完成';
                 const docs = Array.isArray(data.docs) && data.docs.length > 0
-                    ? `<div style="margin-top:4px; font-size:12px; color:#475569;">${data.docs.map(d => `• <code>${this.escapeHtml(d)}</code>`).join('<br>')}</div>`
+                    ? `<div style="margin-top:4px; font-size:12px; color: var(--text-secondary);">${data.docs.map(d => `• <code>${this.escapeHtml(d)}</code>`).join('<br>')}</div>`
                     : '';
                 this.addThoughtStep(container, 'badge-step', '📚 知识召回', `${count}${docs}`);
                 break;
@@ -1834,9 +1894,14 @@ class OnCallAegntApp {
     }
 
     renderAIOpsProgress(container, event) {
+        if (event.type === 'thinking') {
+            this.renderPiThinking(container, event);
+            return 0;
+        }
         if (event.type === 'status' && PI_TURN_STAGES.has(event.stage)) {
+            this.finishPiThinking(container);
             const round = this.getPiActivityRound(container, event.turn_index);
-            if (round && event.stage === 'pi_turn_end' && !round.list.childElementCount) {
+            if (round && event.stage === 'pi_turn_end' && !round.toolCount) {
                 round.title.textContent = '整理回复';
                 if (round.note.hidden) {
                     round.note.textContent = '本轮未调用工具';
@@ -1862,13 +1927,17 @@ class OnCallAegntApp {
             return count;
         }
         if (event.type === 'status' && event.stage === 'assistant_progress') {
+            const steps = container?.querySelector('.agent-thought-steps');
+            if (!steps || !event.message) return 0;
+            const paragraph = document.createElement('p');
+            paragraph.className = 'pi-assistant-progress';
+            paragraph.textContent = event.message;
             const round = this.getPiActivityRound(container, event.turn_index);
-            if (round && event.message) {
-                round.note.textContent = event.message;
-                round.note.hidden = false;
+            if (round) {
+                round.details.before(paragraph);
                 return 0;
             }
-            this.addThoughtStep(container, 'badge-step', '排障进展', this.escapeHtml(event.message || '继续核对证据'));
+            steps.append(paragraph);
             return 1;
         }
         if (event.type === 'step_complete') {
@@ -1947,17 +2016,21 @@ class OnCallAegntApp {
 
     completeThoughtAccordion(container, totalSteps, startTime) {
         if (!container) return;
+        this.finishPiThinking(container);
         const duration = startTime ? ` · 耗时 ${((Date.now() - startTime) / 1000).toFixed(1)}s` : '';
         const rounds = container.piActivityRounds?.size;
         const toolCount = container.activityCalls?.size ?? 0;
         const title = rounds ? `执行过程（${rounds} 轮 · ${toolCount} 次工具${duration}）`
             : `执行过程（${totalSteps} 项${duration}）`;
         this.updateThoughtSummary(container, title, true);
-        this.collapseActivityUnlessInspecting(container);
+        this.collapseActivityUnlessInspecting(container, {completed: true});
     }
 
-    collapseActivityUnlessInspecting(container) {
-        if (!container || container.querySelector?.('.activity-tool[open], .activity-tool-group[open]')) return false;
+    collapseActivityUnlessInspecting(container, {completed = false} = {}) {
+        const openGroup = completed
+            ? '.activity-tool-group[open]:not([data-opened-for-thinking])'
+            : '.activity-tool-group[open]';
+        if (!container || container.querySelector?.(`.activity-tool[open], ${openGroup}`)) return false;
         container.removeAttribute?.('open');
         return true;
     }
@@ -2095,7 +2168,7 @@ class OnCallAegntApp {
 
     updatePiReportPreview(message, timeline, text) {
         const started = this.renderReportPreview(message, text);
-        if (started && timeline?.open) {
+        if (started && timeline?.open && !timeline.querySelector('.pi-assistant-progress')) {
             timeline.collapsedForPreview = this.collapseActivityUnlessInspecting(timeline);
         } else if (!text && timeline?.collapsedForPreview) {
             timeline.open = true;
@@ -2694,7 +2767,7 @@ class OnCallAegntApp {
         };
         const handle = event => {
             if (!event || typeof event.type !== 'string') return false;
-            if (event.type === 'tool_start' || event.type === 'step_complete' || (event.type === 'status' && (PI_TURN_STAGES.has(event.stage) || ['harness_blocked', 'assistant_progress'].includes(event.stage)))
+            if (event.type === 'thinking' || event.type === 'tool_start' || event.type === 'step_complete' || (event.type === 'status' && (PI_TURN_STAGES.has(event.stage) || ['harness_blocked', 'assistant_progress'].includes(event.stage)))
                 || (event.type === 'plan' && Array.isArray(event.plan))) {
                 displayProgress(event);
             } else if (event.type === 'report_preview') {
@@ -2759,6 +2832,7 @@ class OnCallAegntApp {
                 }
             }
         } finally {
+            this.finishPiThinking(timeline);
             reader.releaseLock();
         }
     }

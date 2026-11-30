@@ -1,19 +1,32 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CloudOps Nexus · SRE 智能排障工作台</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20261129_07">
+    <script src="/static/theme.js?v=20261130_03"></script>
+    <link rel="stylesheet" href="/static/styles.css?v=20261130_03">
     <!-- Markdown 渲染库 -->
     <script src="https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js"></script>
-    <!-- 代码高亮库（清爽亮色主题） -->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github.min.css">
+    <!-- 代码高亮库 -->
     <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/es/highlight.min.js"></script>
 </head>
 <body>
+    <svg aria-hidden="true" width="0" height="0" class="theme-icons">
+        <symbol id="themeSun" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/>
+        </symbol>
+        <symbol id="themeMoon" viewBox="0 0 24 24">
+            <path d="M21 13.3A9 9 0 1 1 10.7 3 7 7 0 0 0 21 13.3Z"/>
+        </symbol>
+    </svg>
     <!-- 企业级 SRE 运维应急中台登录页 -->
     <div id="loginOverlay" class="login-overlay">
+        <button class="theme-toggle login-theme-toggle" data-theme-toggle type="button" aria-label="深色模式" aria-pressed="true" title="切换到浅色模式">
+            <svg aria-hidden="true" class="theme-sun"><use href="#themeSun"/></svg>
+            <svg aria-hidden="true" class="theme-moon"><use href="#themeMoon"/></svg>
+        </button>
         <div class="login-bg-grid"></div>
         <div class="login-card">
             <div class="login-brand">
@@ -237,7 +250,8 @@
                     <span class="topbar-cluster-label">PROD-K8S-CLUSTER</span>
                     <span class="topbar-status-badge">ONLINE</span>
                 </div>
-                <div class="topbar-pills">
+                <div class="topbar-actions">
+                    <div class="topbar-pills">
                     <span class="arch-pill">
                         <svg class="pill-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
@@ -268,6 +282,11 @@
                         </svg>
                         <span>证据校验闭环</span>
                     </span>
+                    </div>
+                    <button class="theme-toggle" data-theme-toggle type="button" aria-label="深色模式" aria-pressed="true" title="切换到浅色模式">
+                        <svg aria-hidden="true" class="theme-sun"><use href="#themeSun"/></svg>
+                        <svg aria-hidden="true" class="theme-moon"><use href="#themeMoon"/></svg>
+                    </button>
                 </div>
             </header>
 
@@ -633,7 +652,7 @@
 
     <script src="/static/memory-incidents.js?v=20261110_02"></script>
     <script src="/static/memory-jobs.js?v=20261110_02"></script>
-    <script src="/static/mcp-manager.js?v=20261128_01"></script>
-    <script src="/static/app.js?v=20261129_07"></script>
+    <script src="/static/mcp-manager.js?v=20261130_02"></script>
+    <script src="/static/app.js?v=20261130_02"></script>
 </body>
 </html>

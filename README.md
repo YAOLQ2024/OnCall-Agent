@@ -257,6 +257,22 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 9900
 .\scripts\start-cloud.ps1
 ```
 
+#### 常驻 Pi Worker（单机）
+
+默认通过短命 Pi 子进程排障。配置 `PI_EXECUTION_MODE=worker` 后，FastAPI 在启动时拉起 `PI_WORKER_COUNT` 个 Node 进程，每个同时最多运行 `PI_WORKER_SLOTS` 轮排障。该模式使用 `npm ci --prefix pi_runtime` 安装的 Pi SDK，并要求 CLS 和 Monitor 使用共享 Streamable HTTP MCP。
+
+设置 `PI_EXECUTION_MODE=elastic` 可按需扩缩容。`PI_WORKER_COUNT=4` 是上限，`PI_WORKER_MIN_COUNT=1` 是启动及保底进程数，`PI_WORKER_SLOTS=16` 是每个 Worker 的槽位数。槽位不足时并行启动额外 Worker，空闲 `PI_WORKER_IDLE_SECONDS=300` 秒后回收额外进程。在同一配置下切换到 `PI_EXECUTION_MODE=worker` 会预热固定 4 个进程。
+
+常驻进程复用 Pi SDK 和模型运行时。每轮创建独立的 AgentSession，使用对应的工作目录、日志落盘位置和 JSONL 历史。同一会话串行执行。进程异常退出会结束该进程上的执行，下一轮重新拉起该 Worker。切回 `PI_EXECUTION_MODE=subprocess` 时仍读取相同的历史。
+
+Linux 下可以在独立网络命名空间复现 50 条告警压测。指定已安装相同版本依赖的 Python 和 Pi CLI 路径。
+
+```bash
+unshare -Urn bash -c 'ip link set lo up && exec python scripts/benchmark_pi_workers.py --pi-bin pi_runtime/node_modules/.bin/pi --mode worker --workers 2 --slots 8'
+```
+
+运行短命 Pi 基线时使用 `--mode subprocess --slots 4`。参数 `--scratch-parent` 用来选择 SQLite 和会话落盘的文件系统。脚本输出 P95 入槽、槽位等待、首条证据、进程树 CPU 和峰值 RSS。用 `--mode elastic --workers 4 --slots 16 --verify-shrink` 可验证完整的扩缩容周期。
+
 ### 4. 访问工作台与演示账号
 
 - **Web 运维工作台**：`http://localhost:9900`

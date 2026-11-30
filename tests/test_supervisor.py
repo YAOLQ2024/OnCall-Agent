@@ -171,6 +171,25 @@ async def test_layer3_llm_arbitrate_fallback(mock_supervisor, monkeypatch):
     assert result.intent == IntentType.KNOWLEDGE_QA
     assert result.source == "llm_supervisor"
     assert "LLM 结构化仲裁" in result.reason
+    mock_structured.ainvoke.return_value = IntentDecision(
+        intent="aiops_diagnosis", reason="用户询问服务当前情况", aiops_response="status",
+    )
+    result = await mock_supervisor.route("payment-core-service目前期刊如何？")
+    assert result.intent == IntentType.AIOPS_DIAGNOSIS and result.aiops_response == "status"
+
+
+@pytest.mark.asyncio
+async def test_report_format_requires_an_explicit_request(mock_supervisor):
+    for question, mode in (
+        ("查一下 payment-core-service 目前情况如何？", "status"),
+        ("恢复了吗？", "status"),
+        ("给我一份报告", "report"),
+        ("按报告格式输出", "report"),
+        ("线上服务挂了，帮我定位原因", "answer"),
+        ("线上服务挂了，不用输出排障报告，直接说原因", "answer"),
+    ):
+        route = await mock_supervisor.route(question, previous_diagnosis=True)
+        assert route.intent == IntentType.AIOPS_DIAGNOSIS and route.aiops_response == mode
 
 
 # ==========================================

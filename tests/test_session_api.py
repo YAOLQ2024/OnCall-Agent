@@ -131,6 +131,8 @@ def test_all_chat_routes_persist_final_answer(integrated_app, mode, prefix):
             assert len(done) == 1
             answer = done[0]["data"]["answer"]
         assert answer
+        if prefix == "aiops":
+            assert "steps=1" in answer and "# 排障结论" not in answer
         detail = client.get(f"/api/sessions/{sid}").json()["data"]
         assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
         assert detail["messages"][-1]["content"] == answer
@@ -165,6 +167,8 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
 
     async def run_with_activity(prompt, workspace, cfg):
         yield PiStreamEvent(type="turn_start", data={"turn_index": 1})
+        for phase, text in (("start", ""), ("delta", "核对告警"), ("delta", "和日志"), ("end", "核对告警和日志")):
+            yield PiStreamEvent(type="thinking", message=text, data={"phase": phase, "block_index": 0})
         yield PiStreamEvent(type="text_delta", message="先检查服务是否有错误日志。")
         args = {"command": "head artifacts/service.log", "api_key": "another-private-marker"}
         yield PiStreamEvent(type="tool_start", data={"tool_call_id": "read-1", "tool_name": "bash", "args": args})
@@ -186,6 +190,14 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
         stream = events(response)
         assert "private-marker" not in response.text
         streamed = [event["data"] for event in stream if event["type"] == "aiops_progress"]
+        thinking = [event for event in streamed if event["type"] == "thinking"]
+        assert [
+            (event["phase"], event["text"], event["turn_index"], event["block_index"]) for event in thinking
+        ] == [
+            ("start", "", 1, 0), ("delta", "核对告警", 1, 0), ("delta", "和日志", 1, 0), ("end", "核对告警和日志", 1, 0),
+        ]
+        tool_start = next(i for i, event in enumerate(streamed) if event["type"] == "tool_start")
+        assert streamed.index(thinking[-1]) < tool_start
         assert any(event.get("stage") == "assistant_progress" for event in streamed)
         assert any(event["type"] == "tool_start" and event["tool_call_id"] == "read-1"
                    and event["turn_index"] == 1 for event in streamed)
@@ -195,6 +207,7 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
                               ("pi_turn_start", 2), ("pi_turn_end", 2)]
         detail = client.get("/api/sessions/activity-1")
         assert "private-marker" not in detail.text
+        assert "核对告警" not in detail.text
         trace = detail.json()["data"]["messages"][-1]["execution_trace"]
         step = next(event["data"] for event in trace if event["data"].get("tool_call_id") == "read-1")
         assert step["type"] == "step_complete" and step["duration_ms"] == 19
@@ -212,7 +225,11 @@ def test_pi_activity_previews_survive_history_with_credentials_redacted(integrat
 
 
 def test_pi_report_preview_streams_before_verified_report_and_stays_out_of_history(integrated_app, monkeypatch):
+    from app.agent.supervisor import SupervisorRouter
+    from app.api import chat
+
     app, db, _, _, service = integrated_app
+    monkeypatch.setattr(chat, "supervisor_router", SupervisorRouter())
     submission = ToolCallTrace(tool_call_id="submit", tool_name="submit_diagnosis", args={
         "level": "insufficient_evidence", "explanation": "Known verified report.",
     })
@@ -231,7 +248,7 @@ def test_pi_report_preview_streams_before_verified_report_and_stays_out_of_histo
     monkeypatch.setattr(service.pi_runner, "stream_run", streaming_pi)
     with TestClient(app) as client:
         client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).raise_for_status()
-        response = client.post("/api/chat_stream", json={"Id": "report-preview", "Question": "aiops status"})
+        response = client.post("/api/chat_stream", json={"Id": "report-preview", "Question": "生成一份排障报告"})
     stream = events(response)
     previews = [item["text"] for item in stream if item["type"] == "report_preview"]
     assert previews == ["初步结", "初步结论。"]
@@ -239,6 +256,7 @@ def test_pi_report_preview_streams_before_verified_report_and_stays_out_of_histo
     final_tool = next(i for i, event in enumerate(stream) if event.get("data", {}).get("type") == "step_complete")
     assert first_preview < final_tool
     assert stream[-1]["type"] == "done"
+    assert stream[-1]["data"]["answer"].startswith("# 排障结论")
     assert "初步结论" not in stream[-1]["data"]["answer"]
     saved = db.get_messages("report-preview", "sre_alice")[-1]
     assert saved.message_id == stream[-1]["data"]["message_id"]
@@ -575,3 +593,92 @@ def test_login_guards_cover_auxiliary_apis(integrated_app):
         assert db.list_sessions("sre_alice") == []
         assert client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).status_code == 200
         assert client.get("/api/tools/status").status_code == 200
+
+@pytest.mark.parametrize("mode", ["chat", "chat_stream"])
+def test_diagnostic_followups_keep_evidence_and_inherit_the_incident(integrated_app, monkeypatch, mode):
+    from app.agent.supervisor import IntentType, SupervisorRouter
+    from app.api import chat
+    from app.config import config
+
+    app, db, _, _, service = integrated_app
+    router = SupervisorRouter()
+    llm_route = AsyncMock(return_value=(IntentType.GENERAL_CHAT, .95, "isolated question", "answer"))
+    monkeypatch.setattr(router, "_llm_arbitrate", llm_route)
+    monkeypatch.setattr(chat, "supervisor_router", router)
+    monkeypatch.setattr(config, "pi_execution_mode", "subprocess")
+    monkeypatch.setattr(config, "llm_api_key", "local-secret-to-redact")
+    followup = "还有其他问题吗？"
+    log_check = "继续上一轮。上次定位到哪个服务、哪项配置？这次只核对一条能支持或推翻原结论的日志。"
+
+    async def pi_without_submit(prompt, workspace, cfg):
+        if "目前情况如何" in prompt or prompt == "恢复了吗？":
+            assert "current-status or recovery check" in cfg.append_system_prompt
+            assert "submit_diagnosis" not in cfg.tools
+        tool = ToolCallTrace(tool_call_id="log", tool_name="mcp__cls__search_log", evidence_id="EV-1",
+                             output_preview="ERROR: REDIS_HOST points to the wrong host",
+                             evidence={"data_source_mode": "mock_demo", "logs": [{"level": "ERROR"}]})
+        yield PiStreamEvent(type="tool_end", data=tool.model_dump())
+        result = PiRunResult(run_id=workspace.run_id, provider=cfg.provider, model=cfg.model, settled=True,
+                             status="completed", final_text="已核对 REDIS_HOST 配置与 ERROR 日志。local-secret-to-redact",
+                             tool_traces=[tool])
+        yield PiStreamEvent(type="complete", data=result.model_dump())
+
+    monkeypatch.setattr(service.pi_runner, "stream_run", pi_without_submit)
+    sid = f"continued-incident-{mode}"
+    uid = "sre_alice"
+    db.record_message(sid, "user", "排查 payment-core-service 503", uid)
+    db.record_message(sid, "assistant", "已定位 Redis 地址", uid, execution_trace=[
+        {"type": "route", "data": {"intent": "aiops_diagnosis"}},
+    ])
+    db.record_message(sid, "user", followup, uid)
+    db.record_message(sid, "assistant", "原来误路由的回复", uid, execution_trace=[
+        {"type": "route", "data": {"intent": "general_chat"}},
+    ])
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "123456"}).status_code == 200
+        for question in (followup, log_check):
+            response = client.post(f"/api/{mode}", json={"Id": sid, "Question": question})
+            if mode == "chat_stream":
+                emitted = events(response)
+                route = next(event["data"] for event in emitted if event["type"] == "route")
+                answer = next(event["data"] for event in emitted if event["type"] == "done")
+            else:
+                assert response.status_code == 200, response.text
+                answer = response.json()["data"]
+                route = answer["route"]
+            assert route["intent"] == "aiops_diagnosis"
+            assert "上一轮排障" in route["reason"]
+            assert route["aiops_response"] == "answer" and "diagnosis" not in answer
+            assert "EV-1" in answer["answer"] and "已核对 REDIS_HOST 配置与 ERROR 日志。" in answer["answer"]
+            assert "本轮未确认根因" in answer["answer"] and "演示模拟数据" in answer["answer"]
+            assert "排障结论" not in answer["answer"] and "local-secret-to-redact" not in answer["answer"]
+            stored = db.get_messages(sid, uid)[-1]
+            assert stored.content == answer["answer"]
+            assert any("wrong host" in event["data"].get("result_preview", "") for event in stored.execution_trace)
+
+        for question in ("payment-core-service目前情况如何？", "恢复了吗？"):
+            response = client.post(f"/api/{mode}", json={"Id": sid, "Question": question})
+            response.raise_for_status()
+            if mode == "chat_stream":
+                emitted = events(response)
+                route = next(event["data"] for event in emitted if event["type"] == "route")
+                answer = next(event["data"] for event in emitted if event["type"] == "done")
+            else:
+                answer = response.json()["data"]
+                route = answer["route"]
+            assert route["intent"] == "aiops_diagnosis" and route["aiops_response"] == "status"
+            assert "diagnosis" not in answer
+            assert answer["answer"].startswith("已核对 REDIS_HOST 配置与 ERROR 日志。")
+            assert "EV-1" in answer["answer"] and "演示模拟数据" in answer["answer"]
+            assert "排障结论" not in answer["answer"] and "local-secret-to-redact" not in answer["answer"]
+            assert db.get_messages(sid, uid)[-1].content == answer["answer"]
+
+        llm_route.assert_not_awaited()
+        response = client.post(f"/api/{mode}", json={"Id": sid, "Question": "你好"})
+        route = (events(response)[0]["data"] if mode == "chat_stream" else response.json()["data"]["route"])
+        assert route["intent"] == "general_chat"
+        response = client.post(f"/api/{mode}", json={"Id": sid, "Question": followup})
+        route = (events(response)[0]["data"] if mode == "chat_stream" else response.json()["data"]["route"])
+        assert route["intent"] == "general_chat"
+        llm_route.assert_awaited_once_with(followup)

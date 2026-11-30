@@ -22,6 +22,7 @@ from app.services.knowledge_retrieval_service import knowledge_retrieval_service
 from app.agent.supervisor import supervisor_router
 from app.core.tracing import flush_langsmith
 from app.services.memory_worker import MemoryWorker
+from app.services.aiops_service import aiops_service
 from app.services.webhook_service import webhook_service
 from app.services.builtin_mcp_service import builtin_mcp_service
 
@@ -43,7 +44,7 @@ async def lifespan(app: FastAPI):
         await vector_store_manager.initialize()
         await run_in_threadpool(parent_document_service.initialize)
         await run_in_threadpool(supervisor_router.initialize)
-        async with builtin_mcp_service:
+        async with builtin_mcp_service, aiops_service.pi_runtime():
             await mcp_registry.start()
             logger.info("✅ Milvus 连接成功")
             logger.info("=" * 60)

@@ -45,6 +45,7 @@ class Settings(BaseSettings):
 
     # Empty uses a randomly generated key persisted in the local session database.
     oncall_jwt_secret: SecretStr = SecretStr("")
+    oncall_session_db_path: str = ""
 
     # Manual management remains available independently of runtime recall.
     ltm_enabled: bool = False
@@ -149,6 +150,11 @@ class Settings(BaseSettings):
     pi_max_wall_seconds: float = Field(default=120.0, gt=5, le=600)
     pi_artifact_offload_chars: int = Field(default=4000, ge=500, le=100_000)
     pi_max_concurrency: int = Field(default=4, ge=1, le=32)
+    pi_execution_mode: Literal["subprocess", "worker", "elastic"] = "subprocess"
+    pi_worker_count: int = Field(default=1, ge=1, le=8)
+    pi_worker_slots: int = Field(default=4, ge=1, le=16)
+    pi_worker_min_count: int = Field(default=1, ge=1, le=8)
+    pi_worker_idle_seconds: float = Field(default=300, gt=0)
     pi_sandboxes_dir: str = "data/sandboxes"
     pi_agent_dir: str = ".pi/agent"
     pi_bin_path: str = ""

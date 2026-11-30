@@ -14,23 +14,23 @@ import {
   type HarnessLimits,
 } from "../lib/harness_policy.ts";
 
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
+function envInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function envNonNegativeInt(name: string, fallback: number): number {
-  const raw = process.env[name];
+function envNonNegativeInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function loadLimits(cwd: string): HarnessLimits {
-  const sandboxDir = path.resolve(process.env.ONCALL_SANDBOX_DIR || cwd);
-  const allowedRaw = process.env.ONCALL_ALLOWED_READ_DIRS || "";
+function loadLimits(cwd: string, env: NodeJS.ProcessEnv): HarnessLimits {
+  const sandboxDir = path.resolve(env.ONCALL_SANDBOX_DIR || cwd);
+  const allowedRaw = env.ONCALL_ALLOWED_READ_DIRS || "";
   const allowedReadDirs = allowedRaw
     .split(path.delimiter)
     .map((item) => item.trim())
@@ -38,15 +38,15 @@ function loadLimits(cwd: string): HarnessLimits {
     .map((item) => path.resolve(item));
 
   return {
-    maxSteps: envInt("ONCALL_MAX_STEPS", 15),
-    maxTokens: envInt("ONCALL_MAX_TOKENS", 150_000),
-    maxWallMs: envInt("ONCALL_MAX_WALL_MS", 120_000),
-    loopRepeatLimit: envInt("ONCALL_LOOP_REPEAT_LIMIT", 2),
-    maxConsecutiveErrors: envInt("ONCALL_MAX_CONSECUTIVE_ERRORS", 3),
+    maxSteps: envInt(env, "ONCALL_MAX_STEPS", 15),
+    maxTokens: envInt(env, "ONCALL_MAX_TOKENS", 150_000),
+    maxWallMs: envInt(env, "ONCALL_MAX_WALL_MS", 120_000),
+    loopRepeatLimit: envInt(env, "ONCALL_LOOP_REPEAT_LIMIT", 2),
+    maxConsecutiveErrors: envInt(env, "ONCALL_MAX_CONSECUTIVE_ERRORS", 3),
     sandboxDir,
     allowedReadDirs,
-    allowRemediation: process.env.ONCALL_ALLOW_REMEDIATION === "true",
-    artifactOffloadChars: envNonNegativeInt("ONCALL_ARTIFACT_OFFLOAD_CHARS", 4000),
+    allowRemediation: env.ONCALL_ALLOW_REMEDIATION === "true",
+    artifactOffloadChars: envNonNegativeInt(env, "ONCALL_ARTIFACT_OFFLOAD_CHARS", 4000),
   };
 }
 
@@ -90,11 +90,21 @@ function payloadHasError(rawText: string): boolean {
 }
 
 export default function oncallHarnessExtension(pi: ExtensionAPI) {
-  let limits = loadLimits(process.cwd());
+  bindOncallHarness(pi, process.cwd(), process.env);
+}
+
+export function bindOncallHarness(
+  pi: ExtensionAPI,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  publishInventory?: (tools: string[]) => void,
+) {
+  let limits = loadLimits(cwd, env);
   let tracker = new HarnessRuntimeTracker(limits);
   let budgetWarned = false;
   let evidenceSeq = 0;
-  const remotePrefixes = (process.env.ONCALL_REMOTE_MCP_PREFIXES || "").split(",").filter(Boolean);
+  let lastInventory = "";
+  const remotePrefixes = (env.ONCALL_REMOTE_MCP_PREFIXES || "").split(",").filter(Boolean);
 
   function isPermittedRemote(name: string): boolean {
     if (!remotePrefixes.some((prefix) => name.startsWith(prefix))) return true;
@@ -103,13 +113,20 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
   }
 
   pi.on("before_provider_request", (event) => {
-    const inventoryFile = process.env.ONCALL_MCP_INVENTORY_FILE;
+    const inventoryFile = env.ONCALL_MCP_INVENTORY_FILE;
     const payload = event.payload as { tools?: Array<{ name?: string; function?: { name?: string } }> } | null;
     const tools = payload?.tools;
     if (!Array.isArray(tools)) return;
     const nameOf = (tool: (typeof tools)[number]) => tool.function?.name ?? tool.name ?? "";
     const permitted = tools.filter((tool) => isPermittedRemote(nameOf(tool)));
-    if (inventoryFile) {
+    if (publishInventory) {
+      const names = permitted.map(nameOf).filter((name) => name.startsWith("mcp__"));
+      const inventory = JSON.stringify(names);
+      if (inventory !== lastInventory) {
+        lastInventory = inventory;
+        publishInventory(names);
+      }
+    } else if (inventoryFile) {
       fs.mkdirSync(path.dirname(inventoryFile), { recursive: true });
       fs.writeFileSync(inventoryFile, JSON.stringify(permitted.map(nameOf).filter((name) => name.startsWith("mcp__"))));
     }
@@ -117,14 +134,14 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    limits = loadLimits(ctx.cwd);
+    limits = loadLimits(ctx.cwd, env);
     tracker = new HarnessRuntimeTracker(limits);
     tracker.reset();
     evidenceSeq = 0;
   });
 
   pi.on("agent_start", async (_event, ctx) => {
-    limits = loadLimits(ctx.cwd);
+    limits = loadLimits(ctx.cwd, env);
     tracker = new HarnessRuntimeTracker(limits);
     tracker.reset();
     budgetWarned = false;
@@ -208,7 +225,7 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_before_compact", async (event) => {
-    if (process.env.ONCALL_DETERMINISTIC_COMPACT !== "true") {
+    if (env.ONCALL_DETERMINISTIC_COMPACT !== "true") {
       return undefined;
     }
     const conversationText = serializeConversation(
@@ -236,7 +253,7 @@ export default function oncallHarnessExtension(pi: ExtensionAPI) {
       ),
       explanation: Type.String({
         maxLength: 3000,
-        description: "Concise Markdown bullets (metrics, logs/traces, blast radius/exclusions, and recovery criteria) with EV-x refs.",
+        description: "Concise evidence and reasoning with EV-x refs. Use prose or Markdown bullets to fit the requested answer.",
       }),
       level: Type.Union([Type.Literal("confirmed"), Type.Literal("suspected"), Type.Literal("insufficient_evidence")]),
       root_service: Type.String({ maxLength: 128 }),

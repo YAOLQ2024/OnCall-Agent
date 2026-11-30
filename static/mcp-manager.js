@@ -260,7 +260,7 @@
                                 <span class="mcp-badge">${server.runtime} · ${statusLabel}</span>
                                 ${showPiStatus ? `<span class="mcp-badge" title="${escapeHtml((server.pi.tools || []).join(', '))}">Pi 排障 · ${labelFor(server.pi.status)}</span>` : ''}
                                 <span class="mcp-badge" style="background: rgba(148, 163, 184, 0.15); color: var(--text-secondary);">${escapeHtml(server.transport || 'stdio')}</span>
-                                ${isBuiltin(server.name) ? '<span class="mcp-badge" style="background: rgba(245, 158, 11, 0.12); color: #b45309;">内置服务</span>' : ''}
+                                ${isBuiltin(server.name) ? '<span class="mcp-badge" style="background: var(--tone-warning-bg); color: var(--tone-warning-text);">内置服务</span>' : ''}
                             </div>
                             <div class="mcp-card-actions">
                                 <span style="font-size: 12px; color: var(--text-muted); margin-right: 4px;">${toolsCount} 个工具可用</span>
@@ -270,7 +270,7 @@
                             </div>
                         </div>
                         ${server.last_error ? `
-                            <div style="font-size: 12px; color: #ef4444; background: rgba(239, 68, 68, 0.08); padding: 6px 10px; border-radius: var(--radius-sm);">
+                            <div style="font-size: 12px; color: var(--tone-error-text); background: var(--tone-error-bg); padding: 6px 10px; border-radius: var(--radius-sm);">
                                 错误详情: ${escapeHtml(server.last_error)}
                             </div>
                         ` : ''}
@@ -408,7 +408,7 @@
                 JSON.parse(content);
             } catch (e) {
                 if (statusEl) {
-                    statusEl.innerHTML = `<p style="color: #ef4444;">❌ JSON 语法错误: ${escapeHtml(e.message)}</p>`;
+                    statusEl.innerHTML = `<p style="color: var(--tone-error-text);">❌ JSON 语法错误: ${escapeHtml(e.message)}</p>`;
                 }
                 return;
             }
@@ -422,17 +422,17 @@
                 const data = await res.json();
                 if (res.ok && data.code === 200) {
                     if (statusEl) {
-                    statusEl.innerHTML = '<p style="color: #10b981;">配置已保存。Pi 会在下一次排障时加载。</p>';
+                    statusEl.innerHTML = '<p style="color: var(--tone-success-text);">配置已保存。Pi 会在下一次排障时加载。</p>';
                     }
                     await this.loadData();
                 } else {
                     if (statusEl) {
-                        statusEl.innerHTML = `<p style="color: #ef4444;">❌ 保存失败: ${escapeHtml(data.detail || data.message)}</p>`;
+                        statusEl.innerHTML = `<p style="color: var(--tone-error-text);">❌ 保存失败: ${escapeHtml(data.detail || data.message)}</p>`;
                     }
                 }
             } catch (err) {
                 if (statusEl) {
-                    statusEl.innerHTML = `<p style="color: #ef4444;">❌ 网络异常: ${escapeHtml(err.message)}</p>`;
+                    statusEl.innerHTML = `<p style="color: var(--tone-error-text);">❌ 网络异常: ${escapeHtml(err.message)}</p>`;
                 }
             }
         },

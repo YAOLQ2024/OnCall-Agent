@@ -460,7 +460,17 @@ test('loadWebhookEvents handles empty list and drops stale response after identi
 function activityNode(tag) {
     const node = domTreeNode(tag);
     node.dataset = {};
-    node.append = (...children) => node.children.push(...children);
+    node.addEventListener = () => {};
+    node.appendChild = child => {
+        child.parentNode = node;
+        node.children.push(child);
+    };
+    node.append = (...children) => children.forEach(child => node.appendChild(child));
+    node.before = sibling => {
+        const parent = node.parentNode;
+        sibling.parentNode = parent;
+        parent.children.splice(parent.children.indexOf(node), 0, sibling);
+    };
     node.classList = {contains: name => node.className.split(' ').includes(name)};
     Object.defineProperties(node, {
         lastElementChild: {get: () => node.children.at(-1)},
@@ -504,12 +514,13 @@ test('Pi round headers group real tool calls and history replays nested, escaped
 
     app.renderExecutionTrace({}, events);
     assert.equal(heading, '执行过程（3 轮 · 2 次工具）');
-    assert.equal(steps.children.length, 3);
-    assert.ok(steps.children.every(node => node.tagName === 'DETAILS'));
-    const [first, second, final] = steps.children;
+    assert.equal(steps.children.length, 4);
+    const [progress, first, second, final] = steps.children;
+    assert.equal(progress.className, 'pi-assistant-progress');
+    assert.equal(progress.textContent, '<img src=x onerror=alert(1)>');
+    assert.ok([first, second, final].every(node => node.tagName === 'DETAILS'));
     assert.match(collectText(first.children[0]), /第1轮.*查看告警.*1 次工具/);
     assert.match(collectText(second.children[0]), /第2轮.*检索日志.*1 次工具/);
-    assert.equal(first.children[1].textContent, '<img src=x onerror=alert(1)>');
     const firstList = first.querySelector('.activity-tool-list');
     assert.equal(firstList.childElementCount, 1);
     assert.equal(firstList.children[0].tagName, 'DETAILS');

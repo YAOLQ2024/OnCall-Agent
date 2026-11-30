@@ -18,7 +18,28 @@ from app.agent.pi_harness import (
 )
 from app.agent.pi_harness.sandbox import sanitize_pi_session_id
 from app.models.memory_runtime import MemoryRunContext, RecalledIncident
-from app.services.aiops_service import AIOpsService, SRE_SYSTEM_PROMPT, build_pi_prompt_with_memory
+from app.agent.pi_harness.diagnosis import DiagnosisVerdict
+from app.services.aiops_service import AIOpsService, SRE_SYSTEM_PROMPT, _conversation_answer, build_pi_prompt_with_memory
+
+
+def test_conversational_diagnosis_respects_validated_evidence():
+    submitted = DiagnosisVerdict(
+        level="confirmed", root_service="payment-core-service", summary="Redis 地址配置错误。",
+        explanation="错误率和异常日志相互印证（EV-1、EV-2）。",
+        evidence_ids=["EV-1", "EV-2"],
+    )
+    accepted = _conversation_answer("", submitted, submitted, "answer")
+    assert accepted == "Redis 地址配置错误。\n\n错误率和异常日志相互印证（EV-1、EV-2）。"
+
+    downgraded = submitted.model_copy(update={
+        "level": "suspected", "evidence_ids": ["EV-1"], "next_check": "核对同一时间窗的错误日志。",
+    })
+    answer = _conversation_answer("", downgraded, submitted, "answer")
+    assert "不足以确认根因" in answer and "EV-1" in answer
+    assert submitted.summary not in answer and "EV-2" not in answer
+
+    unavailable = DiagnosisVerdict(level="insufficient_evidence")
+    assert "暂时无法确认" in _conversation_answer("已经恢复。", unavailable, None, "status")
 
 
 def test_sandbox_staging_traversal_and_sanitized_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -154,9 +175,15 @@ async def test_structured_terminal_submit_streams_before_execution(tmp_path, mon
     }
     encoded = json.dumps(args, ensure_ascii=False)
     fragments = [encoded[:encoded.index("已定位")], encoded[encoded.index("已定位"):]]
-    assistant_events = [{"type": "toolcall_start", "toolName": "submit_diagnosis", "contentIndex": 0}]
-    assistant_events.extend({"type": "toolcall_delta", "contentIndex": 0, "delta": part} for part in fragments)
-    assistant_events.append({"type": "toolcall_end", "contentIndex": 0,
+    assistant_events = [
+        {"type": "thinking_start", "contentIndex": 0},
+        {"type": "thinking_delta", "contentIndex": 0, "delta": "核对"},
+        {"type": "thinking_delta", "contentIndex": 0, "delta": "告警"},
+        {"type": "thinking_end", "contentIndex": 0, "content": "核对告警"},
+        {"type": "toolcall_start", "toolName": "submit_diagnosis", "contentIndex": 1},
+    ]
+    assistant_events.extend({"type": "toolcall_delta", "contentIndex": 1, "delta": part} for part in fragments)
+    assistant_events.append({"type": "toolcall_end", "contentIndex": 1,
                              "toolCall": {"name": "submit_diagnosis", "arguments": args}})
     wire = [
         {"type": "turn_start"},
@@ -182,6 +209,13 @@ async def test_structured_terminal_submit_streams_before_execution(tmp_path, mon
 
     previews = [event.message for event in stream if event.type == "report_preview"]
     assert previews == ["故障", "故障已定位。\n\n日志中的值 [redacted]"]
+    assert [(event.data, event.message) for event in stream if event.type == "thinking"] == [
+        ({"phase": "start", "block_index": 0}, ""),
+        ({"phase": "delta", "block_index": 0}, "核对"),
+        ({"phase": "delta", "block_index": 0}, "告警"),
+        ({"phase": "end", "block_index": 0}, "核对告警"),
+    ]
+    assert [event.type for event in stream].index("thinking") < [event.type for event in stream].index("report_preview")
     assert [event.type for event in stream].index("report_preview") < [event.type for event in stream].index("tool_start")
     terminal = stream[-1]
     result = PiRunResult.model_validate(terminal.data)
@@ -302,6 +336,12 @@ def test_m2_build_command_flags_and_sandbox_mcp_session_helpers(tmp_path: Path):
     tools_arg = cmd[cmd.index("--tools") + 1]
     assert "mcp__*" in tools_arg.split(",")
     assert "--append-system-prompt" in cmd
+    assert "--system-prompt" not in cmd
+    backend_cmd = runner.build_command(cfg.model_copy(update={
+        "system_prompt": SRE_SYSTEM_PROMPT, "append_system_prompt": None,
+    }))
+    assert backend_cmd[backend_cmd.index("--system-prompt") + 1] == SRE_SYSTEM_PROMPT
+    assert "--append-system-prompt" not in backend_cmd
 
     mgr = SandboxManager(tmp_path / "sbx")
     ws1 = mgr.get_or_create_session_workspace("sre_alice", "sess/01")
@@ -414,7 +454,8 @@ async def test_m2_aiops_service_sse_translation_and_memory_in_user_turn(tmp_path
 
     async def fake_stream_run(prompt_arg, sandbox, cfg, **kwargs):
         captured["prompt"] = prompt_arg
-        captured["system"] = cfg.append_system_prompt or ""
+        captured["system"] = cfg.system_prompt or ""
+        assert cfg.append_system_prompt is None
         yield PiStreamEvent(type="status", message="启动 Pi 沙盒内核", data={"run_id": sandbox.run_id})
         yield PiStreamEvent(
             type="tool_end",
@@ -458,7 +499,7 @@ async def test_m2_aiops_service_sse_translation_and_memory_in_user_turn(tmp_path
         emitted.append(ev)
 
     assert "HikariPool Exhaustion" in captured["prompt"]
-    assert "HikariPool Exhaustion" not in captured["system"]
+    assert captured["system"] == SRE_SYSTEM_PROMPT
     types = [e["type"] for e in emitted]
     assert types == ["status", "step_complete", "report", "complete"]
     assert emitted[1]["offloaded_artifact"] == "artifacts/mcp__cls__search_log_tc1.log"
